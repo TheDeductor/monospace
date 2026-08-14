@@ -216,7 +216,6 @@ export const EventPopover: React.FC<EventPopoverProps> = ({
                     }`}
                     style={{
                       backgroundColor: sub.color,
-                      ringColor: sub.color,
                     }}
                     title={sub.name}
                   />
