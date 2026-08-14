@@ -1,0 +1,127 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+model Subject {
+  id        String   @id
+  userId    String   @map("user_id")
+  name      String
+  color     String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  folders    Folder[]
+  files      File[]
+  notes      Note[]
+  tasks      Task[]
+  resources  Resource[]
+  focusLogs  FocusLog[]
+
+  @@map("subjects")
+}
+
+model Folder {
+  id        String   @id
+  userId    String   @map("user_id")
+  name      String
+  parentId  String?  @map("parent_id")
+  subjectId String?  @map("subject_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  subject Subject? @relation(fields: [subjectId], references: [id], onDelete: SetNull)
+  files   File[]
+  notes   Note[]
+
+  @@map("folders")
+}
+
+model File {
+  id           String   @id
+  userId       String   @map("user_id")
+  name         String
+  url          String   @default("")
+  size         Int
+  type         String
+  folderId     String?  @map("folder_id")
+  subjectId    String?  @map("subject_id")
+  isFavorite   Boolean  @default(false) @map("is_favorite")
+  lastOpenedAt DateTime @default(now()) @map("last_opened_at")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  folder  Folder?  @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  subject Subject? @relation(fields: [subjectId], references: [id], onDelete: SetNull)
+
+  @@map("files")
+}
+
+model Note {
+  id           String   @id
+  userId       String   @map("user_id")
+  title        String
+  content      String   @default("")
+  folderId     String?  @map("folder_id")
+  subjectId    String?  @map("subject_id")
+  isFavorite   Boolean  @default(false) @map("is_favorite")
+  lastOpenedAt DateTime @default(now()) @map("last_opened_at")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  folder  Folder?  @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  subject Subject? @relation(fields: [subjectId], references: [id], onDelete: SetNull)
+
+  @@map("notes")
+}
+
+model Task {
+  id          String   @id
+  userId      String   @map("user_id")
+  title       String
+  description String   @default("")
+  dueDate     String   @map("due_date")
+  priority    String   @default("medium")
+  status      String   @default("todo")
+  recurrence  String   @default("none")
+  subjectId   String?  @map("subject_id")
+  subtasks    Json     @default("[]")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  subject Subject? @relation(fields: [subjectId], references: [id], onDelete: SetNull)
+
+  @@map("tasks")
+}
+
+model Resource {
+  id          String   @id
+  userId      String   @map("user_id")
+  title       String
+  url         String
+  description String   @default("")
+  type        String
+  subjectId   String?  @map("subject_id")
+  isFavorite  Boolean  @default(false) @map("is_favorite")
+  status      String   @default("none")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  subject Subject? @relation(fields: [subjectId], references: [id], onDelete: SetNull)
+
+  @@map("resources")
+}
+
+model FocusLog {
+  id              String   @id
+  userId          String   @map("user_id")
+  subjectId       String?  @map("subject_id")
+  durationSeconds Int      @map("duration_seconds")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  subject Subject? @relation(fields: [subjectId], references: [id], onDelete: SetNull)
+
+  @@map("focus_logs")
+}
