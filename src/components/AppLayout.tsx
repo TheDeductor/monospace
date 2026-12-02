@@ -6,27 +6,40 @@ import { usePathname, useRouter } from "next/navigation";
 import {
   Search,
   Command,
-  LogOut,
   Menu,
   X,
   CalendarDays,
+  Trash2,
 } from "lucide-react";
 import { useDatabase } from "@/context/DatabaseContext";
 import { CommandPalette } from "@/components/CommandPalette";
+import { DataSafety } from "@/components/DataSafety";
 import { LogoIcon } from "@/components/LogoIcon";
 
-export const AppLayout: React.FC<{ children: React.ReactNode, noPadding?: boolean }> = ({ children, noPadding }) => {
-  const user = useDatabase(s => s.user);
-  const subjects = useDatabase(s => s.subjects);
-  const activeSubjectId = useDatabase(s => s.activeSubjectId);
-  const setActiveSubjectId = useDatabase(s => s.setActiveSubjectId);
-  const addSubject = useDatabase(s => s.addSubject);
-  const logout = useDatabase(s => s.logout);
+/**
+ * AppLayout Component
+ *
+ * Core application shell providing:
+ * - Desktop sidebar with brand logo, main navigation (Dashboard, Planner), and dynamic subjects list
+ * - Inline quick-add subject creator
+ * - Global Command Palette overlay (triggered via Ctrl+K / Cmd+K or sidebar button)
+ * - User profile display
+ * - Responsive mobile header with slide-out drawer
+ */
+export const AppLayout: React.FC<{ children: React.ReactNode; noPadding?: boolean }> = ({
+  children,
+  noPadding,
+}) => {
+  const user = useDatabase((s) => s.user);
+  const subjects = useDatabase((s) => s.subjects);
+  const activeSubjectId = useDatabase((s) => s.activeSubjectId);
+  const setActiveSubjectId = useDatabase((s) => s.setActiveSubjectId);
+  const addSubject = useDatabase((s) => s.addSubject);
+  const deleteSubject = useDatabase((s) => s.deleteSubject);
 
   const pathname = usePathname();
   const router = useRouter();
 
-  // Overlay states
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
@@ -42,27 +55,9 @@ export const AppLayout: React.FC<{ children: React.ReactNode, noPadding?: boolea
         setIsSearchOpen((prev) => !prev);
       }
     };
-
     window.addEventListener("keydown", handleGlobalShortcuts);
     return () => window.removeEventListener("keydown", handleGlobalShortcuts);
   }, []);
-
-  useEffect(() => {
-    if (!user && pathname !== "/" && pathname !== "/onboarding") {
-      router.push("/");
-    }
-  }, [user, pathname, router]);
-
-  if (!user && pathname !== "/") {
-    return (
-      <div className="flex h-screen w-screen items-center justify-center bg-[var(--bg-primary)]">
-        <div className="flex flex-col items-center space-y-4">
-          <div className="w-8 h-8 rounded-full border-2 border-cyan-500 border-t-transparent animate-spin" />
-          <span className="text-xs text-[var(--text-muted)] font-medium">Restoring workspace...</span>
-        </div>
-      </div>
-    );
-  }
 
   const handleAddSubjectSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -72,6 +67,15 @@ export const AppLayout: React.FC<{ children: React.ReactNode, noPadding?: boolea
     addSubject(newSubName.trim(), randomColor);
     setNewSubName("");
     setIsAddingSub(false);
+  };
+
+  const handleDeleteSubject = (subject: { id: string; name: string }) => {
+    const ok = window.confirm(
+      `Delete "${subject.name}"?\n\nIts notes, tasks and files stay in your workspace but lose their subject.`
+    );
+    if (!ok) return;
+    deleteSubject(subject.id);
+    if (pathname.startsWith(`/subject/${subject.id}`)) router.push("/dashboard");
   };
 
   const isHomeActive = pathname === "/dashboard";
@@ -89,7 +93,7 @@ export const AppLayout: React.FC<{ children: React.ReactNode, noPadding?: boolea
           </div>
         </div>
 
-        {/* Primary Navigation Links */}
+        {/* Primary Navigation */}
         <nav className="mt-4 px-3 space-y-1">
           <Link
             href="/dashboard"
@@ -105,51 +109,63 @@ export const AppLayout: React.FC<{ children: React.ReactNode, noPadding?: boolea
 
         {/* Subjects Section */}
         <div className="flex-1 overflow-y-auto px-3 py-4 mt-2">
-          <div className="flex items-center justify-between px-3 mb-2 text-[11px] letter-spacing-[0.08em] uppercase text-[var(--text-muted)]">
+          <div className="flex items-center justify-between px-3 mb-2 text-[11px] uppercase text-[var(--text-muted)]">
             <span>Subjects</span>
           </div>
 
           <div className="space-y-[2px]">
             {subjects.map((sub) => {
-              const isSelected = activeSubjectId === sub.id && pathname.startsWith(`/subject/${sub.id}`);
+              const isSelected =
+                activeSubjectId === sub.id && pathname.startsWith(`/subject/${sub.id}`);
               return (
-                <button
-                  key={sub.id}
-                  onClick={() => {
-                    setActiveSubjectId(sub.id);
-                    router.push(`/subject/${sub.id}`);
-                  }}
-                  className={`flex items-center justify-between w-full px-3 py-2 text-sm font-medium transition-colors border-l-2 ${
-                    isSelected
-                      ? "border-cyan-500 text-[var(--text-primary)] font-semibold"
-                      : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  <div className="flex items-center space-x-3">
-                    <span
-                      className="w-2.5 h-2.5 rounded-full"
-                      style={{ backgroundColor: sub.color }}
-                    />
-                    <span className="truncate">{sub.name}</span>
-                  </div>
-                </button>
+                <div key={sub.id} className="group flex items-center">
+                  <button
+                    onClick={() => {
+                      setActiveSubjectId(sub.id);
+                      router.push(`/subject/${sub.id}`);
+                    }}
+                    className={`flex flex-1 min-w-0 items-center justify-between px-3 py-2 text-sm font-medium transition-colors border-l-2 ${
+                      isSelected
+                        ? "border-[var(--text-primary)] text-[var(--text-primary)] font-semibold"
+                        : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <div className="flex items-center space-x-3 min-w-0">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: sub.color }}
+                      />
+                      <span className="truncate">{sub.name}</span>
+                    </div>
+                  </button>
+                  <button
+                    onClick={() => handleDeleteSubject(sub)}
+                    className="p-1 mr-1 rounded shrink-0 text-[var(--text-muted)] opacity-0 group-hover:opacity-100 hover:text-rose-500 transition-opacity"
+                    title={`Delete ${sub.name}`}
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
               );
             })}
 
             {isAddingSub ? (
-              <form onSubmit={handleAddSubjectSubmit} className="px-3 mt-2 flex flex-col gap-2 border-l-2 border-transparent">
+              <form
+                onSubmit={handleAddSubjectSubmit}
+                className="px-3 mt-2 flex flex-col gap-2 border-l-2 border-transparent"
+              >
                 <input
                   type="text"
                   value={newSubName}
                   onChange={(e) => setNewSubName(e.target.value)}
                   placeholder="Subject name"
-                  className="w-full text-sm px-2 py-1.5 bg-transparent border-b border-[var(--border-light)] outline-hidden text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:border-cyan-500"
+                  className="w-full text-sm px-2 py-1.5 bg-transparent border-b border-[var(--border-light)] outline-hidden text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:border-[var(--text-primary)]"
                   autoFocus
                 />
                 <div className="flex items-center space-x-2">
                   <button
                     type="submit"
-                    className="text-xs font-semibold text-cyan-500 hover:text-cyan-600"
+                    className="text-xs font-semibold text-[var(--text-primary)] hover:opacity-70"
                   >
                     Add
                   </button>
@@ -199,7 +215,7 @@ export const AppLayout: React.FC<{ children: React.ReactNode, noPadding?: boolea
         </div>
       </aside>
 
-      {/* 2. Mobile Bottom Navigation & Header */}
+      {/* 2. Mobile Header + Drawer */}
       <div className="flex flex-col flex-1 h-full overflow-hidden">
         {/* Mobile top bar */}
         <header className="md:hidden flex items-center justify-between px-4 py-3 bg-[var(--bg-sidebar)] border-b border-[var(--border-light)]">
@@ -226,17 +242,17 @@ export const AppLayout: React.FC<{ children: React.ReactNode, noPadding?: boolea
               className="w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold text-white uppercase"
               style={{ backgroundColor: user?.avatarColor || "#00c9c8" }}
             >
-              {user?.name ? user.name[0] : "U"}
+              {user?.name ? user.name[0] : "M"}
             </span>
           </div>
         </header>
 
-        {/* Mobile Sidebar Overlay Drawer */}
+        {/* Mobile Sidebar Drawer */}
         {isMobileMenuOpen && (
           <div className="md:hidden fixed inset-0 z-50 flex bg-black/60 backdrop-blur-xs animate-fade-in">
             <div className="w-64 h-full bg-[var(--bg-sidebar)] border-r border-[var(--border-light)] flex flex-col p-4">
               <div className="flex items-center justify-between mb-6 pb-2 border-b border-[var(--border-light)]">
-                <span className="font-bold text-sm font-sans">Monospace Subjects</span>
+                <span className="font-bold text-sm font-sans">Subjects</span>
                 <button
                   onClick={() => setIsMobileMenuOpen(false)}
                   className="p-1 rounded-md text-[var(--text-muted)]"
@@ -250,14 +266,15 @@ export const AppLayout: React.FC<{ children: React.ReactNode, noPadding?: boolea
                   href="/dashboard"
                   onClick={() => setIsMobileMenuOpen(false)}
                   className={`flex items-center space-x-3 w-full px-2 py-2 text-sm font-medium rounded-lg transition-colors ${
-                    isHomeActive ? "text-cyan-500 bg-cyan-500/10" : "text-[var(--text-secondary)] hover:bg-[var(--bg-active)]"
+                    isHomeActive
+                      ? "text-[var(--text-primary)] bg-[var(--bg-active)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-active)]"
                   }`}
                 >
                   Home
                 </Link>
               </div>
 
-              {/* Subject list */}
               <div className="flex-grow overflow-y-auto">
                 <span className="block text-[10px] uppercase font-semibold text-[var(--text-muted)] tracking-wider mb-2 px-2">
                   Subjects
@@ -271,10 +288,15 @@ export const AppLayout: React.FC<{ children: React.ReactNode, noPadding?: boolea
                       router.push(`/subject/${sub.id}`);
                     }}
                     className={`flex items-center space-x-3 w-full px-3 py-2 rounded-lg text-sm font-medium mb-1 transition-colors ${
-                      activeSubjectId === sub.id ? "text-cyan-500" : "text-[var(--text-secondary)]"
+                      activeSubjectId === sub.id
+                        ? "text-[var(--text-primary)] font-semibold"
+                        : "text-[var(--text-secondary)]"
                     }`}
                   >
-                    <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: sub.color }} />
+                    <span
+                      className="w-2.5 h-2.5 rounded-full"
+                      style={{ backgroundColor: sub.color }}
+                    />
                     <span>{sub.name}</span>
                   </button>
                 ))}
@@ -285,7 +307,9 @@ export const AppLayout: React.FC<{ children: React.ReactNode, noPadding?: boolea
                   href="/planner"
                   onClick={() => setIsMobileMenuOpen(false)}
                   className={`flex items-center space-x-3 w-full px-2 py-2 text-sm font-medium rounded-lg transition-colors ${
-                    isPlannerActive ? "text-cyan-500 bg-cyan-500/10" : "text-[var(--text-secondary)] hover:bg-[var(--bg-active)]"
+                    isPlannerActive
+                      ? "text-[var(--text-primary)] bg-[var(--bg-active)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-active)]"
                   }`}
                 >
                   <CalendarDays className="w-4 h-4 mr-3" />
@@ -293,7 +317,6 @@ export const AppLayout: React.FC<{ children: React.ReactNode, noPadding?: boolea
                 </Link>
               </div>
 
-              {/* Settings / Actions */}
               <div className="border-t border-[var(--border-light)] mt-4 pt-4 px-2 space-y-1">
                 <Link
                   href="/settings"
@@ -312,26 +335,24 @@ export const AppLayout: React.FC<{ children: React.ReactNode, noPadding?: boolea
                   <Command className="w-4 h-4" />
                   <span>Search</span>
                 </button>
-                <button
-                  onClick={logout}
-                  className="flex items-center space-x-3 w-full px-3 py-2 text-sm font-medium text-rose-500"
-                >
-                  <LogOut className="w-4 h-4" />
-                  <span>Log Out</span>
-                </button>
               </div>
             </div>
           </div>
         )}
 
         {/* Main Content Area */}
-        <main className={`flex-1 bg-[var(--bg-primary)] flex flex-col ${noPadding ? "overflow-hidden" : "overflow-y-auto px-4 py-6 md:px-8 md:py-8"}`}>
+        <main
+          className={`flex-1 bg-[var(--bg-primary)] flex flex-col ${
+            noPadding ? "overflow-hidden" : "overflow-y-auto px-4 py-6 md:px-8 md:py-8"
+          }`}
+        >
           {noPadding ? children : <div className="w-full max-w-6xl mx-auto">{children}</div>}
         </main>
       </div>
 
       <CommandPalette isOpen={isSearchOpen} onClose={() => setIsSearchOpen(false)} />
+      {/* Requests persistent storage and mirrors edits to the user's backup file. */}
+      <DataSafety />
     </div>
   );
 };
-

@@ -3,10 +3,19 @@
 import React, { useMemo, useCallback } from "react";
 import { useDatabase } from "@/context/DatabaseContext";
 import { AppLayout } from "@/components/AppLayout";
+import { FirstRunModal } from "@/components/FirstRunModal";
 import { ChevronRight, CalendarDays, Clock } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 
+/**
+ * Main Workspace Dashboard
+ * Central command center displaying:
+ * - Time-based greeting and active subject spotlight
+ * - Quick jump to recent subject workspaces
+ * - Cross-subject task queue (due today and incomplete priorities)
+ * - Daily calendar agenda schedule
+ */
 export default function DashboardPage() {
   const user = useDatabase(s => s.user);
   const tasks = useDatabase(s => s.tasks);
@@ -82,20 +91,18 @@ export default function DashboardPage() {
     return `${h12}:${String(m).padStart(2, "0")} ${ampm}`;
   };
 
-  if (!user) {
-    return null;
-  }
-
   return (
-    <AppLayout>
-      <div className="max-w-3xl mx-auto py-12 space-y-12 animate-slide-up">
-        
-        {/* Header Greeting */}
-        <div className="text-center space-y-2">
-          <h1 className="text-3xl font-display text-[var(--text-primary)] font-[300]">
-            {greeting}, {user.name}
-          </h1>
-        </div>
+    <>
+      <FirstRunModal />
+      <AppLayout>
+        <div className="max-w-3xl mx-auto py-12 space-y-12 animate-slide-up">
+          
+          {/* Header Greeting */}
+          <div className="text-center space-y-2">
+            <h1 className="text-3xl font-display text-[var(--text-primary)] font-[300]">
+              {greeting}{user ? `, ${user.name}` : ""}
+            </h1>
+          </div>
 
         {/* Continue Studying Card */}
         {activeSubject ? (
@@ -289,6 +296,7 @@ export default function DashboardPage() {
         </div>
 
       </div>
-    </AppLayout>
+      </AppLayout>
+    </>
   );
 }

@@ -10,6 +10,11 @@ interface CommandPaletteProps {
   onClose: () => void;
 }
 
+/**
+ * Command Palette (Ctrl+K / Cmd+K)
+ * Universal search interface across notes, tasks, files, web resources, and subjects.
+ * Provides keyboard navigation (ArrowUp, ArrowDown, Enter, Escape) and fuzzy matching.
+ */
 export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose }) => {
   const notes = useDatabase(s => s.notes);
   const tasks = useDatabase(s => s.tasks);
@@ -21,12 +26,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
   const [selectedIndex, setSelectedIndex] = useState(0);
   const router = useRouter();
   const containerRef = useRef<HTMLDivElement>(null);
-
-  // Stable ref for onClose
-  const onCloseRef = useRef(onClose);
-  useEffect(() => {
-    onCloseRef.current = onClose;
-  }, [onClose]);
 
   // Memoize compiled search items
   const items = useMemo(() => [
@@ -44,14 +43,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
   }, [items, search]);
 
   const handleSelect = useCallback((item: typeof items[number]) => {
-    onCloseRef.current();
+    onClose();
     if (item.type === "subject") {
       setActiveSubjectId(item.id);
       router.push("/dashboard");
     } else {
       router.push(item.path);
     }
-  }, [setActiveSubjectId, router]);
+  }, [onClose, setActiveSubjectId, router]);
 
   // Keyboard listener to close or navigate — uses refs for filteredResults to avoid stale closure
   const filteredResultsRef = useRef(filteredResults);
@@ -59,57 +58,57 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
     filteredResultsRef.current = filteredResults;
   }, [filteredResults]);
 
+  const selectedIndexRef = useRef(selectedIndex);
+  useEffect(() => {
+    selectedIndexRef.current = selectedIndex;
+  }, [selectedIndex]);
+
   useEffect(() => {
     if (!isOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        onCloseRef.current();
+        onClose();
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
-        setSelectedIndex((prev) => Math.min(prev + 1, filteredResultsRef.current.length - 1));
+        setSelectedIndex((prev) =>
+          Math.max(0, Math.min(prev + 1, filteredResultsRef.current.length - 1))
+        );
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         setSelectedIndex((prev) => Math.max(prev - 1, 0));
       } else if (e.key === "Enter") {
         e.preventDefault();
-        setSelectedIndex((prev) => {
-          if (filteredResultsRef.current[prev]) {
-            handleSelect(filteredResultsRef.current[prev]);
-          }
-          return prev;
-        });
+        // Select outside the state updater: updaters must stay pure, otherwise
+        // navigation can fire twice under StrictMode / concurrent rendering.
+        const item = filteredResultsRef.current[selectedIndexRef.current];
+        if (item) handleSelect(item);
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, handleSelect]);
+  }, [isOpen, handleSelect, onClose]);
 
-  // Click outside to close — uses onCloseRef
+  // Click outside to close
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        onCloseRef.current();
+        onClose();
       }
     };
     if (isOpen) {
       document.addEventListener("mousedown", handleClickOutside);
     }
     return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, [isOpen]);
-
-  // Reset indices on search query change
-  useEffect(() => {
-    setSelectedIndex(0);
-  }, [search]);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
   const getIcon = (type: string) => {
     switch (type) {
       case "note":
-        return <FileText className="w-4 h-4 text-cyan-500" />;
+        return <FileText className="w-4 h-4 text-[var(--text-muted)]" />;
       case "task":
         return <CheckSquare className="w-4 h-4 text-teal-500" />;
       case "file":
@@ -137,7 +136,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
             className="flex-1 text-sm bg-transparent outline-hidden text-[var(--text-primary)] placeholder-[var(--text-muted)]"
             placeholder="Type a command or search workspace..."
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setSelectedIndex(0);
+            }}
             autoFocus
           />
           <kbd className="hidden sm:inline-flex items-center gap-0.5 px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)] bg-[var(--bg-sidebar)] border border-[var(--border-light)] rounded-sm">

@@ -1,30 +1,39 @@
 "use client";
 
-import React, { useMemo, useState, useRef, useCallback, useEffect } from "react";
+import React, { useMemo, useState, useRef } from "react";
 import { useDatabase } from "@/context/DatabaseContext";
 import { AppLayout } from "@/components/AppLayout";
 import { useParams, useRouter } from "next/navigation";
 import { FullScreenNoteEditor } from "@/components/FullScreenNoteEditor";
 import { CustomPdfViewer } from "@/components/CustomPdfViewer";
+import { useFileUrl } from "@/hooks/useFileUrl";
 import { 
   FileText, 
   FolderOpen, 
   Folder,
   Bookmark, 
-  Plus,
-  ChevronRight,
-  UploadCloud,
-  Image as ImageIcon,
-  Video,
-  File as FileIconOutline,
-  FolderPlus,
-  Maximize,
-  Minimize,
-  Trash,
-  X
+  Plus, 
+  ChevronRight, 
+  UploadCloud, 
+  Image as ImageIcon, 
+  Video, 
+  File as FileIconOutline, 
+  FolderPlus, 
+  Maximize, 
+  Minimize, 
+  Trash, 
+  X 
 } from "lucide-react";
 
-
+/**
+ * Subject Workspace Page
+ * Central study hub for an individual subject.
+ * Integrates:
+ * - Nested hierarchical folder/file tree with instant client preview and drag-drop upload
+ * - Markdown note cards with full-screen editor support
+ * - Task list with completion toggling and status management
+ * - Web resources and bookmark collection
+ */
 export default function SubjectWorkspacePage() {
   const { id } = useParams() as { id: string };
   const router = useRouter();
@@ -44,6 +53,7 @@ export default function SubjectWorkspacePage() {
   const updateFile = useDatabase(s => s.updateFile);
   const deleteFile = useDatabase(s => s.deleteFile);
   const addResource = useDatabase(s => s.addResource);
+  const deleteResource = useDatabase(s => s.deleteResource);
   const folders = useDatabase(s => s.folders);
   const addFolder = useDatabase(s => s.addFolder);
 
@@ -71,7 +81,6 @@ export default function SubjectWorkspacePage() {
   const subjectResources = useMemo(() => resources.filter(r => r.subjectId === id), [resources, id]);
 
   const incompleteTasks = useMemo(() => subjectTasks.filter(t => t.status !== "completed"), [subjectTasks]);
-  const pinnedNote = useMemo(() => subjectNotes.find(n => n.isFavorite) || subjectNotes[0], [subjectNotes]);
 
   // Drag and drop states
   const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
@@ -81,6 +90,7 @@ export default function SubjectWorkspacePage() {
   const [activeFileId, setActiveFileId] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const activeFile = subjectFiles.find(f => f.id === activeFileId);
+  const activeFileBlobUrl = useFileUrl(activeFile);
 
   if (!user) return null;
   
@@ -90,7 +100,7 @@ export default function SubjectWorkspacePage() {
         <div className="flex flex-col items-center justify-center h-full text-[var(--text-muted)] space-y-4">
           <FolderOpen className="w-12 h-12" />
           <h2 className="text-xl font-display">Subject not found</h2>
-          <button onClick={() => router.push("/dashboard")} className="text-cyan-500 hover:underline">
+          <button onClick={() => router.push("/dashboard")} className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline">
             Go back to Dashboard
           </button>
         </div>
@@ -133,6 +143,27 @@ export default function SubjectWorkspacePage() {
     setNewFolderName("");
   };
 
+  const fileTypeFromName = (fileName: string): "pdf" | "image" | "document" => {
+    const ext = fileName.split(".").pop()?.toLowerCase();
+    if (ext === "pdf") return "pdf";
+    if (ext && ["png", "jpg", "jpeg", "gif", "webp", "svg"].includes(ext)) return "image";
+    return "document";
+  };
+
+  // Uploads every dropped/selected file; surfaces quota failures instead of
+  // dropping them on the floor, and no longer silently ignores all but the first.
+  const uploadFiles = async (files: FileList | File[], folderId: string | null) => {
+    for (const file of Array.from(files)) {
+      try {
+        await addFile(file.name, file.size, fileTypeFromName(file.name), folderId, id, file);
+      } catch {
+        window.alert(
+          `Could not save "${file.name}". This browser's storage may be full — remove some files and try again.`
+        );
+      }
+    }
+  };
+
   const toggleFolder = (folderId: string) => {
     setOpenFolderIds(prev => {
       const next = new Set(prev);
@@ -165,10 +196,7 @@ export default function SubjectWorkspacePage() {
                   if (fileId) {
                     updateFile(fileId, { folderId: folder.id });
                   } else if (e.dataTransfer.files?.length > 0) {
-                    const file = e.dataTransfer.files[0];
-                    const ext = file.name.split('.').pop()?.toLowerCase();
-                    const type = (ext === 'pdf') ? 'pdf' : (ext && ['png', 'jpg', 'jpeg', 'gif'].includes(ext)) ? 'image' : 'document';
-                    addFile(file.name, file.size, type, folder.id, id, file);
+                    void uploadFiles(e.dataTransfer.files, folder.id);
                   }
                 }}
               >
@@ -258,8 +286,9 @@ export default function SubjectWorkspacePage() {
   const handlePageDragLeave = (e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    if (!e.dataTransfer.types.includes("Files")) return;
-    dragCounter.current -= 1;
+    // Don't gate on dataTransfer.types here: it is frequently empty on dragleave,
+    // which used to leave the "drop files" overlay stuck on screen.
+    dragCounter.current = Math.max(0, dragCounter.current - 1);
     if (dragCounter.current === 0) {
       setIsDraggingFile(false);
     }
@@ -279,22 +308,13 @@ export default function SubjectWorkspacePage() {
     dragCounter.current = 0;
     setIsDraggingFile(false);
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      const file = e.dataTransfer.files[0];
-      // Map file extension to standard type enum
-      const ext = file.name.split('.').pop()?.toLowerCase();
-      const type = (ext === 'pdf') ? 'pdf' : (ext && ['png', 'jpg', 'jpeg', 'gif'].includes(ext)) ? 'image' : 'document';
-      
-      addFile(file.name, file.size, type, null, id, file);
+      void uploadFiles(e.dataTransfer.files, null);
     }
   };
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
-      const file = e.target.files[0];
-      const ext = file.name.split('.').pop()?.toLowerCase();
-      const type = (ext === 'pdf') ? 'pdf' : (ext && ['png', 'jpg', 'jpeg', 'gif'].includes(ext)) ? 'image' : 'document';
-      
-      addFile(file.name, file.size, type, null, id, file);
+      void uploadFiles(e.target.files, null);
     }
     // Reset the input value so the same file can be selected again if needed
     if (fileInputRef.current) {
@@ -312,9 +332,9 @@ export default function SubjectWorkspacePage() {
         onDrop={handlePageDrop}
       >
         {isDraggingFile && (
-          <div className="absolute inset-0 z-50 bg-cyan-500/10 backdrop-blur-[2px] border-2 border-dashed border-cyan-500 flex flex-col items-center justify-center pointer-events-none">
-            <UploadCloud className="w-16 h-16 text-cyan-500 mb-4 animate-bounce" />
-            <span className="text-2xl font-bold text-cyan-700">Drop files to upload to {subject.name}</span>
+          <div className="absolute inset-0 z-50 bg-[var(--text-primary)]/5 backdrop-blur-[2px] border-2 border-dashed border-[var(--text-primary)]/40 flex flex-col items-center justify-center pointer-events-none">
+            <UploadCloud className="w-16 h-16 text-[var(--text-primary)] mb-4 animate-bounce opacity-60" />
+            <span className="text-2xl font-bold text-[var(--text-primary)] opacity-70">Drop files to upload to {subject.name}</span>
           </div>
         )}
 
@@ -384,29 +404,29 @@ export default function SubjectWorkspacePage() {
 
               {/* File Viewer */}
               <div className="absolute inset-0 overflow-hidden">
-                {/* Non-blocking upload progress badge */}
-                {activeFile.isUploading && (
-                  <div className="absolute top-3 right-3 z-20 flex items-center space-x-2 bg-[var(--bg-surface)]/90 backdrop-blur-sm border border-[var(--border-light)] rounded-full px-3 py-1.5 shadow-sm">
-                    <div className="w-3 h-3 border-2 border-cyan-500 border-t-transparent rounded-full animate-spin" />
-                    <span className="text-[11px] font-medium text-[var(--text-muted)]">Syncing to cloud...</span>
+                {/* An empty src would re-request the page itself, so wait for the blob. */}
+                {!activeFileBlobUrl ? (
+                  <div className="w-full h-full flex items-center justify-center text-[13px] text-[var(--text-muted)]">
+                    Loading file…
                   </div>
-                )}
-                {activeFile.type === "image" ? (
+                ) : activeFile.type === "image" ? (
                   <div className="w-full h-full flex items-center justify-center bg-[var(--bg-surface)]">
-                    <img src={activeFile.url} alt={activeFile.name} className="max-w-full max-h-full object-contain" />
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={activeFileBlobUrl} alt={activeFile.name} className="max-w-full max-h-full object-contain" />
                   </div>
                 ) : activeFile.name.endsWith(".mp4") || activeFile.name.endsWith(".webm") ? (
-                  <video src={activeFile.url} controls className="w-full h-full object-contain bg-black" />
+                  <video src={activeFileBlobUrl} controls className="w-full h-full object-contain bg-black" />
                 ) : activeFile.type === "pdf" || activeFile.name.endsWith(".pdf") ? (
                   <CustomPdfViewer
-                    file={activeFile.url}
+                    file={activeFileBlobUrl}
+                    fileId={activeFile.id}
                     fileName={activeFile.name}
                     onFullscreenToggle={() => setIsFullscreen(!isFullscreen)}
                     isFullscreen={isFullscreen}
                   />
                 ) : (
                   <embed 
-                    src={activeFile.url} 
+                    src={activeFileBlobUrl} 
                     className="w-full h-full border-none" 
                     title={activeFile.name} 
                   />
@@ -422,7 +442,7 @@ export default function SubjectWorkspacePage() {
               <FileText className="w-8 h-8 mb-3 opacity-30" />
               <span className="text-[13px]">Select a file to view it</span>
               <span className="text-[11px] mt-1 opacity-60">or drag &amp; drop files to upload</span>
-              <span className="text-[10px] mt-2 font-medium text-cyan-500 opacity-80">(Double-click anywhere here to browse)</span>
+              <span className="text-[10px] mt-2 font-medium text-[var(--text-muted)] opacity-80">(Double-click anywhere here to browse)</span>
               
               <input
                 type="file"
@@ -467,7 +487,7 @@ export default function SubjectWorkspacePage() {
                         type="checkbox"
                         checked={task.status === "completed"}
                         onChange={() => handleTaskToggle(task.id, task.status)}
-                        className="w-3.5 h-3.5 rounded-sm border-[var(--border-light)] text-cyan-500 focus:ring-cyan-500 cursor-pointer flex-shrink-0"
+                        className="w-3.5 h-3.5 rounded-sm border-[var(--border-light)] accent-black cursor-pointer flex-shrink-0"
                       />
                       <span className="ml-2 text-[13px] text-[var(--text-primary)] truncate">
                         {task.title}
@@ -553,13 +573,20 @@ export default function SubjectWorkspacePage() {
               {subjectResources.length > 0 ? (
                 <div className="space-y-2">
                   {subjectResources.slice(0, 4).map(res => (
-                    <div key={res.id} className="flex items-start">
+                    <div key={res.id} className="flex items-start group">
                       <Bookmark className="w-3.5 h-3.5 text-[var(--text-muted)] mt-0.5 shrink-0" />
-                      <div className="ml-2 overflow-hidden">
-                        <a href={res.url} target="_blank" rel="noreferrer" className="text-[13px] text-[var(--text-primary)] hover:text-teal-500 hover:underline truncate block">
+                      <div className="ml-2 overflow-hidden flex-1">
+                        <a href={res.url} target="_blank" rel="noreferrer" className="text-[13px] text-[var(--text-primary)] hover:underline truncate block">
                           {res.title}
                         </a>
                       </div>
+                      <button
+                        onClick={() => deleteResource(res.id)}
+                        className="ml-2 opacity-0 group-hover:opacity-100 transition-opacity p-0.5 text-[var(--text-muted)] hover:text-red-500 shrink-0"
+                        title="Delete link"
+                      >
+                        <Trash className="w-3 h-3" />
+                      </button>
                     </div>
                   ))}
                 </div>

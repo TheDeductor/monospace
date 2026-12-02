@@ -77,14 +77,19 @@
   font-family: var(--font-display);
 }
 
-/* Gradient Mesh for Landing page background */
-.bg-mesh-gradient {
-  background-color: var(--bg-primary);
+/* Clean architectural background grid for minimalist pages */
+.bg-grid-subtle {
+  background-size: 32px 32px;
   background-image: 
-    radial-gradient(at 0% 0%, rgba(0, 201, 200, 0.08) 0px, transparent 50%),
-    radial-gradient(at 50% 0%, rgba(139, 92, 246, 0.05) 0px, transparent 50%),
-    radial-gradient(at 100% 0%, rgba(236, 72, 153, 0.04) 0px, transparent 50%);
+    linear-gradient(to right, var(--border-light) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--border-light) 1px, transparent 1px);
 }
+
+.bg-dot-subtle {
+  background-image: radial-gradient(var(--border-medium) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
 
 
 
@@ -449,3 +454,16 @@
   border-left: none;
   border-top: none;
 }
+
+.popover-arrow.left {
+  left: -7px;
+  border-top: none;
+  border-right: none;
+}
+
+.popover-arrow.right {
+  right: -7px;
+  border-left: none;
+  border-bottom: none;
+}
+

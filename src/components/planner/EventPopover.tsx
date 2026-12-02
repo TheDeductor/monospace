@@ -1,8 +1,8 @@
 "use client";
 
-import React, { useState, useEffect, useRef, useCallback } from "react";
-import { ChevronDown, Clock, FileText, X } from "lucide-react";
-import type { Subject } from "@/context/DatabaseContext";
+import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { Clock, FileText, Trash2, Calendar, Check, X } from "lucide-react";
+import type { Subject, PlannerEvent } from "@/context/DatabaseContext";
 
 interface EventPopoverProps {
   isOpen: boolean;
@@ -10,20 +10,23 @@ interface EventPopoverProps {
   date: Date;
   onClose: () => void;
   onSave: (data: {
+    id?: string;
     title: string;
+    description?: string;
     date: string;
     startTime: string;
     endTime: string;
     subjectId: string | null;
     color: string;
   }) => void;
+  onDelete?: (id: string) => void;
   subjects: Subject[];
-  containerRef?: React.RefObject<HTMLElement | null>;
+  eventToEdit?: PlannerEvent | null;
 }
 
 const MONTH_NAMES_SHORT = [
-  "Jan","Feb","Mar","Apr","May","Jun",
-  "Jul","Aug","Sep","Oct","Nov","Dec",
+  "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
 const formatDateKey = (d: Date) => {
@@ -33,71 +36,150 @@ const formatDateKey = (d: Date) => {
   return `${y}-${m}-${day}`;
 };
 
-const formatTimeLabel = (t: string) => {
+const formatTimeDisplay = (t: string) => {
   const [h, m] = t.split(":").map(Number);
   const ampm = h >= 12 ? "PM" : "AM";
   const h12 = h === 0 ? 12 : h > 12 ? h - 12 : h;
   return `${h12}:${String(m).padStart(2, "0")} ${ampm}`;
 };
 
-const HOURS: string[] = [];
+const formatDuration = (start: string, end: string) => {
+  const [sh, sm] = start.split(":").map(Number);
+  const [eh, em] = end.split(":").map(Number);
+  const mins = eh * 60 + em - (sh * 60 + sm);
+  if (!Number.isFinite(mins) || mins <= 0) return "";
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  if (h === 0) return `${m} min`;
+  return m === 0 ? `${h} hr` : `${h} hr ${m} min`;
+};
+
+// 15-minute intervals throughout 24 hours
+const TIME_OPTIONS: string[] = [];
 for (let h = 0; h < 24; h++) {
   for (let m = 0; m < 60; m += 15) {
-    HOURS.push(`${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`);
+    TIME_OPTIONS.push(`${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`);
   }
 }
 
+/**
+ * macOS Calendar-style Event Popover / Inspector
+ *
+ * Anchors directly to the clicked calendar cell or event pill with an arrow.
+ * Supports:
+ * - Event creation & editing
+ * - Notes / description (fully readable and editable)
+ * - Subject assignment and color preview
+ * - Time adjustment (start / end)
+ * - Esc key to dismiss immediately
+ */
 export const EventPopover: React.FC<EventPopoverProps> = ({
   isOpen,
   anchorRect,
   date,
   onClose,
   onSave,
+  onDelete,
   subjects,
-  containerRef,
+  eventToEdit,
 }) => {
   const [title, setTitle] = useState("");
   const [startTime, setStartTime] = useState("09:00");
   const [endTime, setEndTime] = useState("10:00");
   const [subjectId, setSubjectId] = useState<string | null>(null);
   const [notes, setNotes] = useState("");
-  const [showNotes, setShowNotes] = useState(false);
   const [showTimeEdit, setShowTimeEdit] = useState(false);
   const [closing, setClosing] = useState(false);
 
   const popoverRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLInputElement>(null);
 
-  // Reset state when opening
-  useEffect(() => {
-    if (isOpen) {
+  // Sync state whenever opening or switching target event
+  const [prevIsOpen, setPrevIsOpen] = useState(isOpen);
+  const [prevEventId, setPrevEventId] = useState<string | null>(null);
+
+  const currentEventId = eventToEdit?.id || null;
+
+  if (isOpen && (!prevIsOpen || currentEventId !== prevEventId)) {
+    setPrevIsOpen(true);
+    setPrevEventId(currentEventId);
+    if (eventToEdit) {
+      setTitle(eventToEdit.title || "");
+      setStartTime(eventToEdit.startTime || "09:00");
+      setEndTime(eventToEdit.endTime || "10:00");
+      setSubjectId(eventToEdit.subjectId || null);
+      setNotes(eventToEdit.description || "");
+    } else {
       setTitle("");
       setStartTime("09:00");
       setEndTime("10:00");
       setSubjectId(null);
       setNotes("");
-      setShowNotes(false);
-      setShowTimeEdit(false);
-      setClosing(false);
-      setTimeout(() => titleRef.current?.focus(), 100);
+    }
+    setShowTimeEdit(false);
+    setClosing(false);
+  } else if (!isOpen && prevIsOpen) {
+    setPrevIsOpen(false);
+    setPrevEventId(null);
+  }
+
+  // Auto-focus title input when popover opens
+  useEffect(() => {
+    if (isOpen) {
+      const timer = setTimeout(() => titleRef.current?.focus(), 80);
+      return () => clearTimeout(timer);
     }
   }, [isOpen]);
 
-  // Close on Escape
+  const handleClose = useCallback(() => {
+    setClosing(true);
+    setTimeout(() => onClose(), 120);
+  }, [onClose]);
+
+  const handleSave = useCallback(() => {
+    if (!title.trim()) return;
+    const selectedSubject = subjects.find((s) => s.id === subjectId);
+    const color = selectedSubject?.color || eventToEdit?.color || "#00c9c8";
+
+    onSave({
+      id: eventToEdit?.id,
+      title: title.trim(),
+      description: notes.trim(),
+      date: eventToEdit ? eventToEdit.date : formatDateKey(date),
+      startTime,
+      endTime,
+      subjectId,
+      color,
+    });
+    setClosing(true);
+    setTimeout(() => onClose(), 120);
+  }, [title, notes, eventToEdit, date, startTime, endTime, subjectId, subjects, onSave, onClose]);
+
+  const handleDelete = useCallback(() => {
+    if (eventToEdit && onDelete) {
+      onDelete(eventToEdit.id);
+      setClosing(true);
+      setTimeout(() => onClose(), 120);
+    }
+  }, [eventToEdit, onDelete, onClose]);
+
+  // Close on Escape or Enter
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
         handleClose();
-      } else if (e.key === "Enter" && !e.shiftKey) {
+      } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
         handleSave();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, title, startTime, endTime, subjectId]);
+  }, [isOpen, handleClose, handleSave]);
 
-  // Close on click outside
+  // Close on outside click
   useEffect(() => {
     if (!isOpen) return;
     const handleClickOutside = (e: MouseEvent) => {
@@ -109,68 +191,73 @@ export const EventPopover: React.FC<EventPopoverProps> = ({
         }
       }
     };
-    // Delay to avoid the double-click that opened us from immediately closing
     const timer = setTimeout(() => {
       window.addEventListener("mousedown", handleClickOutside);
-    }, 200);
+    }, 150);
     return () => {
       clearTimeout(timer);
       window.removeEventListener("mousedown", handleClickOutside);
     };
-  }, [isOpen, title, startTime, endTime, subjectId]);
+  }, [isOpen, title, handleClose, handleSave]);
 
-  const handleClose = useCallback(() => {
-    setClosing(true);
-    setTimeout(() => onClose(), 130);
-  }, [onClose]);
+  // Determine active color
+  const selectedSubject = subjects.find((s) => s.id === subjectId);
+  const activeColor = selectedSubject?.color || eventToEdit?.color || "#00c9c8";
 
-  const handleSave = useCallback(() => {
-    if (!title.trim()) return;
-    const selectedSubject = subjects.find((s) => s.id === subjectId);
-    const color = selectedSubject?.color || "#00c9c8";
-    onSave({
-      title: title.trim(),
-      date: formatDateKey(date),
-      startTime,
-      endTime,
-      subjectId,
-      color,
-    });
-    setClosing(true);
-    setTimeout(() => onClose(), 130);
-  }, [title, date, startTime, endTime, subjectId, subjects, onSave, onClose]);
+  // Calculate smart anchor coordinates
+  const positioning = useMemo(() => {
+    if (!anchorRect) return null;
 
-  if (!isOpen || !anchorRect) return null;
+    const viewportW = typeof window !== "undefined" ? window.innerWidth : 1200;
+    const viewportH = typeof window !== "undefined" ? window.innerHeight : 800;
+    const popoverWidth = 350;
+    const popoverHeight = 390;
 
-  // Position the popover relative to the anchor cell
-  const viewportH = typeof window !== "undefined" ? window.innerHeight : 800;
-  const viewportW = typeof window !== "undefined" ? window.innerWidth : 1200;
-  const popoverWidth = 320;
-  const popoverHeight = 340;
+    const spaceRight = viewportW - anchorRect.right;
+    const spaceLeft = anchorRect.left;
 
-  // Determine if popover goes above or below
-  const spaceBelow = viewportH - anchorRect.bottom;
-  const showBelow = spaceBelow > popoverHeight + 20;
+    let placement: "right" | "left" | "bottom" | "top";
+    let top = 0;
+    let left = 0;
+    let arrowTop = 0;
+    let arrowLeft = 0;
 
-  // Calculate top/left
-  let top: number;
-  let arrowPosition: "top" | "bottom";
+    // Prefer side placement (macOS Calendar style)
+    if (spaceRight >= popoverWidth + 16) {
+      placement = "right";
+      left = anchorRect.right + 10;
+      top = anchorRect.top + Math.min(30, anchorRect.height / 2) - 45;
+      top = Math.max(16, Math.min(top, viewportH - popoverHeight - 16));
+      arrowTop = Math.max(20, Math.min(anchorRect.top + Math.min(24, anchorRect.height / 2) - top, popoverHeight - 30));
+    } else if (spaceLeft >= popoverWidth + 16) {
+      placement = "left";
+      left = anchorRect.left - popoverWidth - 10;
+      top = anchorRect.top + Math.min(30, anchorRect.height / 2) - 45;
+      top = Math.max(16, Math.min(top, viewportH - popoverHeight - 16));
+      arrowTop = Math.max(20, Math.min(anchorRect.top + Math.min(24, anchorRect.height / 2) - top, popoverHeight - 30));
+    } else {
+      // Narrow viewport fallback (below or above)
+      const spaceBelow = viewportH - anchorRect.bottom;
+      if (spaceBelow >= popoverHeight + 16) {
+        placement = "bottom";
+        top = anchorRect.bottom + 8;
+        left = Math.max(12, Math.min(anchorRect.left + anchorRect.width / 2 - popoverWidth / 2, viewportW - popoverWidth - 12));
+        arrowLeft = Math.max(20, Math.min(anchorRect.left + anchorRect.width / 2 - left - 6, popoverWidth - 28));
+      } else {
+        placement = "top";
+        top = Math.max(12, anchorRect.top - popoverHeight - 8);
+        left = Math.max(12, Math.min(anchorRect.left + anchorRect.width / 2 - popoverWidth / 2, viewportW - popoverWidth - 12));
+        arrowLeft = Math.max(20, Math.min(anchorRect.left + anchorRect.width / 2 - left - 6, popoverWidth - 28));
+      }
+    }
 
-  if (showBelow) {
-    top = anchorRect.bottom + 8;
-    arrowPosition = "top";
-  } else {
-    top = anchorRect.top - popoverHeight - 8;
-    arrowPosition = "bottom";
-  }
+    return { placement, top, left, arrowTop, arrowLeft, popoverWidth };
+  }, [anchorRect]);
 
-  let left = anchorRect.left + anchorRect.width / 2 - popoverWidth / 2;
-  // Clamp to viewport
-  left = Math.max(8, Math.min(left, viewportW - popoverWidth - 8));
+  if (!isOpen || !anchorRect || !positioning) return null;
 
-  const arrowLeft = anchorRect.left + anchorRect.width / 2 - left - 6;
-
-  const dateStr = `${date.getDate()} ${MONTH_NAMES_SHORT[date.getMonth()]} ${date.getFullYear()}`;
+  const eventDate = eventToEdit ? new Date(eventToEdit.date + "T00:00:00") : date;
+  const dateStr = `${eventDate.getDate()} ${MONTH_NAMES_SHORT[eventDate.getMonth()]} ${eventDate.getFullYear()}`;
 
   return (
     <div className="fixed inset-0 z-[200]" style={{ pointerEvents: "none" }}>
@@ -178,144 +265,200 @@ export const EventPopover: React.FC<EventPopoverProps> = ({
         ref={popoverRef}
         className={`absolute ${closing ? "animate-popover-out" : "animate-popover-in"}`}
         style={{
-          top,
-          left,
-          width: popoverWidth,
+          top: positioning.top,
+          left: positioning.left,
+          width: positioning.popoverWidth,
           pointerEvents: "auto",
         }}
       >
-        {/* Arrow */}
+        {/* Pointer Arrow */}
         <div
-          className={`popover-arrow ${arrowPosition}`}
-          style={{ left: Math.max(12, Math.min(arrowLeft, popoverWidth - 24)) }}
+          className={`popover-arrow ${positioning.placement}`}
+          style={
+            positioning.placement === "right" || positioning.placement === "left"
+              ? { top: positioning.arrowTop }
+              : { left: positioning.arrowLeft }
+          }
         />
 
-        {/* Popover body */}
-        <div className="bg-[var(--bg-surface)] border border-[var(--border-light)] rounded-xl shadow-[var(--shadow-premium)] overflow-hidden">
-          {/* Title input */}
-          <div className="p-4 pb-2">
-            <div className="flex items-start justify-between gap-2">
+        {/* Popover Card */}
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-light)] rounded-xl shadow-[var(--shadow-premium)] overflow-hidden flex flex-col text-[var(--text-primary)]">
+          
+          {/* Header with Color Indicator Strip & Title */}
+          <div className="p-4 pb-3 border-b border-[var(--border-light)] flex items-start gap-3 bg-[var(--bg-sidebar)]/50">
+            {/* Color accent bar */}
+            <div
+              className="w-1.5 self-stretch rounded-full shrink-0 min-h-[32px] transition-colors"
+              style={{ backgroundColor: activeColor }}
+            />
+
+            <div className="flex-1 min-w-0">
               <input
                 ref={titleRef}
                 type="text"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder="New Event"
-                className="flex-1 text-lg font-semibold bg-transparent outline-none text-[var(--text-primary)] placeholder-[var(--text-muted)]"
+                placeholder="Event Title..."
+                className="w-full text-base font-semibold bg-transparent outline-none text-[var(--text-primary)] placeholder-[var(--text-muted)]"
               />
-              {/* Subject color dot selector */}
-              <div className="flex items-center gap-1 mt-1">
-                {subjects.slice(0, 5).map((sub) => (
+              <div className="text-[11px] text-[var(--text-muted)] mt-0.5 flex items-center gap-1.5">
+                <Calendar className="w-3 h-3" />
+                <span>{dateStr}</span>
+              </div>
+            </div>
+
+            {/* Close button */}
+            <button
+              type="button"
+              onClick={handleClose}
+              className="text-[var(--text-muted)] hover:text-[var(--text-primary)] p-1 rounded hover:bg-[var(--bg-active)] transition-colors"
+              title="Close (Esc)"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Body content */}
+          <div className="p-4 space-y-3.5 text-xs">
+            
+            {/* Subject Selector */}
+            <div>
+              <label className="block text-[10px] font-mono uppercase tracking-wider text-[var(--text-muted)] font-semibold mb-1">
+                Subject / Course
+              </label>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setSubjectId(null)}
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-all ${
+                    subjectId === null
+                      ? "bg-[var(--text-primary)] text-[var(--bg-primary)] border-[var(--text-primary)]"
+                      : "bg-[var(--bg-surface)] border-[var(--border-light)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  General
+                </button>
+                {subjects.map((sub) => (
                   <button
                     key={sub.id}
-                    onClick={() => setSubjectId(subjectId === sub.id ? null : sub.id)}
-                    className={`w-4 h-4 rounded-sm transition-all duration-100 ${
+                    type="button"
+                    onClick={() => setSubjectId(sub.id)}
+                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border transition-all ${
                       subjectId === sub.id
-                        ? "ring-2 ring-offset-1 ring-offset-[var(--bg-surface)] scale-110"
-                        : "opacity-60 hover:opacity-100"
+                        ? "bg-[var(--bg-active)] border-[var(--border-medium)] text-[var(--text-primary)] shadow-xs"
+                        : "bg-[var(--bg-surface)] border-[var(--border-light)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                     }`}
-                    style={{
-                      backgroundColor: sub.color,
-                    }}
-                    title={sub.name}
-                  />
+                  >
+                    <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: sub.color }} />
+                    <span className="truncate max-w-[100px]">{sub.name}</span>
+                  </button>
                 ))}
               </div>
             </div>
-          </div>
 
-          {/* Subject name display */}
-          {subjectId && (
-            <div className="px-4 pb-2">
-              <span
-                className="text-[11px] font-semibold px-2 py-0.5 rounded-full"
-                style={{
-                  backgroundColor: subjects.find(s => s.id === subjectId)?.color + "20",
-                  color: subjects.find(s => s.id === subjectId)?.color,
-                }}
-              >
-                {subjects.find(s => s.id === subjectId)?.name}
-              </span>
+            {/* Time Selector */}
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[10px] font-mono uppercase tracking-wider text-[var(--text-muted)] font-semibold flex items-center gap-1">
+                  <Clock className="w-3 h-3 text-[var(--text-muted)]" />
+                  <span>Time</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setShowTimeEdit(!showTimeEdit)}
+                  className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline font-medium"
+                >
+                  {showTimeEdit ? "Done" : "Change time"}
+                </button>
+              </div>
+
+              {!showTimeEdit ? (
+                <div className="px-3 py-2 rounded-lg bg-[var(--bg-primary)] border border-[var(--border-light)] text-[var(--text-primary)] font-mono text-xs flex items-center justify-between">
+                  <span>{formatTimeDisplay(startTime)} – {formatTimeDisplay(endTime)}</span>
+                  <span className="text-[10px] text-[var(--text-muted)]">{formatDuration(startTime, endTime)}</span>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-2 p-2.5 rounded-lg bg-[var(--bg-primary)] border border-[var(--border-light)]">
+                  <div>
+                    <span className="text-[10px] text-[var(--text-muted)] font-mono block mb-1">Starts</span>
+                    <select
+                      value={startTime}
+                      onChange={(e) => setStartTime(e.target.value)}
+                      className="w-full text-xs font-mono bg-[var(--bg-surface)] border border-[var(--border-medium)] rounded-md px-2 py-1.5 text-[var(--text-primary)] outline-none"
+                    >
+                      {TIME_OPTIONS.map((t) => (
+                        <option key={`start-${t}`} value={t}>{formatTimeDisplay(t)}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-[var(--text-muted)] font-mono block mb-1">Ends</span>
+                    <select
+                      value={endTime}
+                      onChange={(e) => setEndTime(e.target.value)}
+                      className="w-full text-xs font-mono bg-[var(--bg-surface)] border border-[var(--border-medium)] rounded-md px-2 py-1.5 text-[var(--text-primary)] outline-none"
+                    >
+                      {TIME_OPTIONS.map((t) => (
+                        <option key={`end-${t}`} value={t}>{formatTimeDisplay(t)}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
             </div>
-          )}
 
-          {/* Divider */}
-          <div className="h-px bg-[var(--border-light)] mx-4" />
-
-          {/* Date & Time */}
-          <button
-            className="w-full flex items-center gap-3 px-4 py-2.5 text-left hover:bg-[var(--bg-active)] transition-colors duration-100"
-            onClick={() => setShowTimeEdit(!showTimeEdit)}
-          >
-            <Clock className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
-            <span className="text-[13px] text-[var(--text-primary)]">
-              {dateStr}, {formatTimeLabel(startTime)} to {formatTimeLabel(endTime)}
-            </span>
-          </button>
-
-          {/* Time editor (expandable) */}
-          {showTimeEdit && (
-            <div className="px-4 pb-3 flex items-center gap-2">
-              <select
-                value={startTime}
-                onChange={(e) => setStartTime(e.target.value)}
-                className="flex-1 px-2 py-1.5 text-xs bg-[var(--bg-sidebar)] border border-[var(--border-light)] rounded-lg outline-none text-[var(--text-primary)]"
-              >
-                {HOURS.map((t) => (
-                  <option key={t} value={t}>{formatTimeLabel(t)}</option>
-                ))}
-              </select>
-              <span className="text-[var(--text-muted)] text-xs">→</span>
-              <select
-                value={endTime}
-                onChange={(e) => setEndTime(e.target.value)}
-                className="flex-1 px-2 py-1.5 text-xs bg-[var(--bg-sidebar)] border border-[var(--border-light)] rounded-lg outline-none text-[var(--text-primary)]"
-              >
-                {HOURS.map((t) => (
-                  <option key={t} value={t}>{formatTimeLabel(t)}</option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          {/* Add Notes */}
-          <button
-            className="w-full flex items-center gap-3 px-4 py-2.5 text-left hover:bg-[var(--bg-active)] transition-colors duration-100"
-            onClick={() => setShowNotes(!showNotes)}
-          >
-            <FileText className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
-            <span className="text-[13px] text-[var(--text-muted)]">
-              Add Notes
-            </span>
-          </button>
-
-          {showNotes && (
-            <div className="px-4 pb-3">
+            {/* Notes / Description Field (Fully accessible and editable) */}
+            <div>
+              <label className="block text-[10px] font-mono uppercase tracking-wider text-[var(--text-muted)] font-semibold mb-1 flex items-center gap-1">
+                <FileText className="w-3 h-3 text-[var(--text-muted)]" />
+                <span>Notes &amp; Details</span>
+              </label>
               <textarea
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
-                placeholder="Type notes here..."
-                className="w-full px-3 py-2 text-xs bg-[var(--bg-sidebar)] border border-[var(--border-light)] rounded-lg outline-none text-[var(--text-primary)] placeholder-[var(--text-muted)] resize-none h-16"
+                placeholder="Add lecture topics, zoom links, exam chapters, or notes..."
+                rows={3}
+                className="w-full text-xs bg-[var(--bg-primary)] border border-[var(--border-light)] rounded-lg p-2.5 text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--text-primary)] transition-colors resize-none leading-relaxed"
               />
             </div>
-          )}
 
-          {/* Action bar */}
-          <div className="flex items-center justify-end gap-2 px-4 py-3 border-t border-[var(--border-light)] bg-[var(--bg-sidebar)]">
-            <button
-              onClick={handleClose}
-              className="px-3 py-1.5 text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
-            >
-              Cancel
-            </button>
-            <button
-              onClick={handleSave}
-              disabled={!title.trim()}
-              className="px-4 py-1.5 text-[11px] font-bold bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white rounded-md transition-all duration-150 disabled:opacity-40 disabled:cursor-not-allowed shadow-sm"
-            >
-              Create Event
-            </button>
           </div>
+
+          {/* Footer Actions */}
+          <div className="p-3 border-t border-[var(--border-light)] bg-[var(--bg-sidebar)]/30 flex items-center justify-between">
+            {eventToEdit && onDelete ? (
+              <button
+                type="button"
+                onClick={handleDelete}
+                className="flex items-center gap-1 text-[11px] text-rose-500 hover:text-rose-600 font-medium px-2 py-1 rounded hover:bg-rose-500/10 transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete</span>
+              </button>
+            ) : (
+              <div />
+            )}
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleClose}
+                className="px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-medium rounded-md hover:bg-[var(--bg-active)] transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleSave}
+                disabled={!title.trim()}
+                className="px-4 py-1.5 text-xs font-semibold bg-[var(--text-primary)] text-[var(--bg-primary)] hover:opacity-90 active:scale-[0.98] disabled:opacity-40 transition-all rounded-md shadow-xs flex items-center gap-1.5"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>{eventToEdit ? "Save Changes" : "Create Event"}</span>
+              </button>
+            </div>
+          </div>
+
         </div>
       </div>
     </div>

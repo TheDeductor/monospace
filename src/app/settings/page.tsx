@@ -1,7 +1,24 @@
 "use client";
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
-import { useDatabase } from "@/context/DatabaseContext";
+import { set as idbSet } from "idb-keyval";
+import { useDatabase, DB_STORAGE_KEY } from "@/context/DatabaseContext";
+import {
+  buildBackupPayload,
+  clearBackupHandle,
+  ensurePersistentStorage,
+  getBackupHandle,
+  hasWritePermission,
+  isBackupSupported,
+  lastBackupAt,
+  pickBackupFile,
+  readFileBlobs,
+  restoreFileBlobs,
+  storageStatus as readStorageStatus,
+  writeBackup,
+  type BackupState,
+  type StorageStatus,
+} from "@/lib/backup";
 import { AppLayout } from "@/components/AppLayout";
 import {
   User,
@@ -11,26 +28,36 @@ import {
   Palette,
   ShieldAlert,
   Check,
-  LogOut,
-  UserX,
-  HardDrive
+  HardDrive,
+  LogOut
 } from "lucide-react";
 
+/**
+ * User Settings & Workspace Management
+ * Provides:
+ * - Profile customization (name, signature theme color)
+ * - Theme selection (light paper tint vs deep space dark)
+ * - Full JSON workspace export / backup and restore
+ * - Account deletion (wipes both local IndexedDB/localStorage and Supabase Cloud)
+ */
 export default function SettingsPage() {
   const user = useDatabase(s => s.user);
-  const login = useDatabase(s => s.login);
+  const setProfile = useDatabase(s => s.setProfile);
   const resetDatabase = useDatabase(s => s.resetDatabase);
-  const setTheme = useDatabase(s => s.setTheme);
   const logout = useDatabase(s => s.logout);
-  const subjects = useDatabase(s => s.subjects);
-  const folders = useDatabase(s => s.folders);
-  const files = useDatabase(s => s.files);
-  const notes = useDatabase(s => s.notes);
-  const tasks = useDatabase(s => s.tasks);
-  const resources = useDatabase(s => s.resources);
-  const focusLogs = useDatabase(s => s.focusLogs);
+  const setTheme = useDatabase(s => s.setTheme);
 
-  const [name, setName] = useState(user?.name || "");
+  // Data-safety status (offline cache, persistent storage, automatic backup)
+  const [swActive, setSwActive] = useState(false);
+  const [storage, setStorage] = useState<StorageStatus>("unsupported");
+  const [backupSupported, setBackupSupported] = useState(false);
+  const [backupName, setBackupName] = useState<string | null>(null);
+  const [lastBackup, setLastBackup] = useState<string | null>(null);
+  const [backupMessage, setBackupMessage] = useState<string | null>(null);
+
+  // `null` means "untouched": fall back to the stored name, which is only
+  // available after the store hydrates from IndexedDB.
+  const [name, setName] = useState<string | null>(null);
   const [avatarColor, setAvatarColor] = useState(user?.avatarColor || "#00c9c8");
   const [savedProfile, setSavedProfile] = useState(false);
   const [importedStatus, setImportedStatus] = useState<"none" | "success" | "error">("none");
@@ -50,29 +77,77 @@ export default function SettingsPage() {
 
   const handleProfileSave = useCallback((e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
-    
-    // login(name, avatarColor, []) is safe: the rewritten login spreads
-    // prev.subjects and only appends from the initialSubjects array.
-    // Passing [] means existing subjects are fully preserved.
-    login(name.trim(), avatarColor, []);
+    const nextName = (name ?? user?.name ?? "").trim();
+    if (!nextName) return;
+    setProfile(nextName, avatarColor, []);
     setSavedProfile(true);
     if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
     savedTimerRef.current = setTimeout(() => setSavedProfile(false), 1500);
-  }, [name, avatarColor, login]);
+  }, [name, user?.name, avatarColor, setProfile]);
 
-  // Export database as JSON
-  const handleExportData = useCallback(async () => {
-    const backup = {
-      user,
-      subjects,
-      folders,
-      files,
-      notes,
-      tasks,
-      resources,
-      focusLogs
+  const refreshDataSafety = useCallback(async () => {
+    setStorage(await readStorageStatus());
+    setBackupSupported(isBackupSupported());
+    setBackupName((await getBackupHandle())?.name ?? null);
+    setLastBackup(lastBackupAt());
+  }, []);
+
+  useEffect(() => {
+    // Deferred so the effect body itself performs no state updates on mount.
+    const id = setTimeout(() => {
+      setSwActive(!!navigator.serviceWorker?.controller);
+      void refreshDataSafety();
+    }, 0);
+    const poll = setInterval(() => setLastBackup(lastBackupAt()), 5000);
+    return () => {
+      clearTimeout(id);
+      clearInterval(poll);
     };
+  }, [refreshDataSafety]);
+
+  const handleProtectStorage = useCallback(async () => {
+    setStorage(await ensurePersistentStorage());
+  }, []);
+
+  const handleChooseBackup = useCallback(async () => {
+    try {
+      const handle = await pickBackupFile();
+      if (!handle) return;
+      setBackupMessage(`Automatic backups will be written to ${handle.name}.`);
+      await refreshDataSafety();
+    } catch {
+      setBackupMessage("Couldn't create the backup file. Try again.");
+    }
+  }, [refreshDataSafety]);
+
+  const handleBackupNow = useCallback(async () => {
+    const handle = await getBackupHandle();
+    if (!handle) return;
+    if (!(await hasWritePermission(handle, true))) {
+      setBackupMessage("Permission expired — choose the backup file again.");
+      return;
+    }
+    setBackupMessage("Backing up…");
+    const { blobs, omitted } = await readFileBlobs();
+    await writeBackup(handle, buildBackupPayload(useDatabase.getState() as unknown as BackupState, blobs, omitted));
+    setLastBackup(lastBackupAt());
+    setBackupMessage(omitted ? "Backed up — files above 25 MB were skipped." : "Backed up.");
+  }, []);
+
+  const handleDisableBackup = useCallback(async () => {
+    await clearBackupHandle();
+    setBackupName(null);
+    setBackupMessage("Automatic backups are off.");
+  }, []);
+
+  // Export database as JSON — same payload the automatic backup writes
+  const handleExportData = useCallback(async () => {
+    const { blobs, omitted } = await readFileBlobs();
+    const backup = buildBackupPayload(
+      useDatabase.getState() as unknown as BackupState,
+      blobs,
+      omitted
+    );
 
     const element = document.createElement("a");
     const fileBlob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
@@ -84,7 +159,7 @@ export default function SettingsPage() {
     document.body.removeChild(element);
     // Revoke the object URL to free memory
     URL.revokeObjectURL(objectUrl);
-  }, [user, subjects, folders, files, notes, tasks, resources, focusLogs]);
+  }, []);
 
   // Import database from JSON
   const handleImportData = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -109,8 +184,23 @@ export default function SettingsPage() {
         if (stateData) {
 
           const payload = isWrapped ? parsed : { state: stateData, version: 0 };
-          localStorage.setItem("monospace_db", JSON.stringify(payload));
-          
+
+          // Backups may carry uploaded file bytes as base64. Write those into
+          // IndexedDB first, then persist only the file metadata.
+          const incomingFiles = (payload.state.files ?? []) as Array<{ id: string; data?: string }>;
+          if (incomingFiles.some((f) => f.data)) {
+            await restoreFileBlobs(incomingFiles);
+            payload.state.files = incomingFiles.map((file) => {
+              const copy = { ...file };
+              delete copy.data;
+              return copy;
+            });
+          }
+
+          // Zustand persist keeps the workspace in IndexedDB (see DatabaseContext),
+          // so the backup must be written there — localStorage is never read.
+          await idbSet(DB_STORAGE_KEY, JSON.stringify(payload));
+
           setImportedStatus("success");
           if (importTimerRef.current) clearTimeout(importTimerRef.current);
           importTimerRef.current = setTimeout(() => {
@@ -122,7 +212,7 @@ export default function SettingsPage() {
           if (importTimerRef.current) clearTimeout(importTimerRef.current);
           importTimerRef.current = setTimeout(() => setImportedStatus("none"), 2000);
         }
-      } catch (err) {
+      } catch {
         setImportedStatus("error");
         if (importTimerRef.current) clearTimeout(importTimerRef.current);
         importTimerRef.current = setTimeout(() => setImportedStatus("none"), 2000);
@@ -131,43 +221,6 @@ export default function SettingsPage() {
     fileReader.readAsText(filesList[0]);
   }, []);
 
-  const [isDeleting, setIsDeleting] = useState(false);
-
-  const handleDeleteAccount = async () => {
-    if (!user) return;
-    const confirmDelete = confirm("Are you absolutely sure you want to permanently delete your account? This will wipe all cloud data and local data and cannot be undone.");
-    if (!confirmDelete) return;
-
-    setIsDeleting(true);
-
-    try {
-      const res = await fetch("/api/auth/delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userId: user.id })
-      });
-
-      if (!res.ok) {
-        const err = await res.json();
-        alert(`Failed to delete account: ${err.error}`);
-        setIsDeleting(false);
-        return;
-      }
-
-      // If successful, wipe local data and sign out
-      resetDatabase();
-      await logout();
-      window.location.href = "/";
-    } catch (err) {
-      alert("An unexpected error occurred while deleting your account.");
-      setIsDeleting(false);
-    }
-  };
-
-  const handleLogout = async () => {
-    await logout();
-    window.location.href = "/";
-  };
 
   return (
     <AppLayout>
@@ -183,7 +236,7 @@ export default function SettingsPage() {
         {/* 1. Profile customization form */}
         <div className="bg-[var(--bg-surface)] border border-[var(--border-light)] rounded-[var(--radius-lg)] p-6 space-y-4 shadow-xs">
           <div className="flex items-center space-x-2.5 pb-2 border-b border-[var(--border-light)]">
-            <User className="w-4 h-4 text-cyan-500" />
+            <User className="w-4 h-4 text-[var(--text-muted)]" />
             <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--text-primary)]">User Profile</h2>
           </div>
 
@@ -192,8 +245,8 @@ export default function SettingsPage() {
               <label className="block text-[10px] font-bold text-[var(--text-muted)] uppercase mb-1">Your Name</label>
               <input
                 type="text"
-                className="w-full px-3 py-2 text-xs bg-[var(--bg-sidebar)] border border-[var(--border-light)] rounded-[var(--radius-md)] outline-hidden text-[var(--text-primary)] focus:border-cyan-500"
-                value={name}
+                className="w-full px-3 py-2 text-xs bg-[var(--bg-sidebar)] border border-[var(--border-light)] rounded-[var(--radius-md)] outline-hidden text-[var(--text-primary)] focus:border-[var(--text-primary)]"
+                value={name ?? user?.name ?? ""}
                 onChange={(e) => setName(e.target.value)}
               />
             </div>
@@ -207,7 +260,7 @@ export default function SettingsPage() {
                     type="button"
                     onClick={() => setAvatarColor(color)}
                     className={`w-6 h-6 rounded-full border border-black/5 cursor-pointer transition-transform ${
-                      avatarColor === color ? "scale-115 ring-2 ring-cyan-500/40" : ""
+                      avatarColor === color ? "scale-115 ring-2 ring-[var(--text-primary)]/30" : ""
                     }`}
                     style={{ backgroundColor: color }}
                   />
@@ -218,7 +271,7 @@ export default function SettingsPage() {
             <button
               type="submit"
               className={`flex items-center px-4 py-2 text-xs font-bold rounded-md shadow-xs transition-colors cursor-pointer ${
-                savedProfile ? "bg-emerald-500 text-white" : "bg-cyan-500 hover:bg-cyan-600 text-white"
+                savedProfile ? "bg-emerald-500 text-white" : "bg-[var(--text-primary)] text-[var(--bg-primary)] hover:opacity-90"
               }`}
             >
               {savedProfile ? (
@@ -236,7 +289,7 @@ export default function SettingsPage() {
         {/* 2. Appearance */}
         <div className="bg-[var(--bg-surface)] border border-[var(--border-light)] rounded-[var(--radius-lg)] p-6 space-y-4 shadow-xs">
           <div className="flex items-center space-x-2.5 pb-2 border-b border-[var(--border-light)]">
-            <Palette className="w-4 h-4 text-cyan-500" />
+            <Palette className="w-4 h-4 text-[var(--text-muted)]" />
             <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--text-primary)]">Appearance</h2>
           </div>
 
@@ -262,10 +315,115 @@ export default function SettingsPage() {
           </div>
         </div>
 
-        {/* 3. Database Backup & Restore */}
+        {/* 3. Data safety: offline cache, persistent storage, automatic backup */}
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-light)] rounded-[var(--radius-lg)] p-6 space-y-5 shadow-xs">
+          <div className="flex items-center space-x-2.5 pb-2 border-b border-[var(--border-light)]">
+            <HardDrive className="w-4 h-4 text-[var(--text-muted)]" />
+            <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--text-primary)]">Data Safety</h2>
+          </div>
+
+          {/* Offline cache */}
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+            <div className="sm:pr-6">
+              <p className="text-sm font-bold text-[var(--text-primary)]">Offline cache</p>
+              <p className="text-[11px] text-[var(--text-muted)] mt-1 leading-relaxed">
+                The app shell is stored on this device, so an installed copy opens without a network
+                connection. Your notes and files never leave this browser.
+              </p>
+            </div>
+            <span
+              className={`shrink-0 px-2 py-1 text-[10px] font-bold uppercase tracking-wide rounded-md ${
+                swActive
+                  ? "bg-emerald-500/10 text-emerald-500"
+                  : "bg-[var(--bg-sidebar)] text-[var(--text-muted)]"
+              }`}
+            >
+              {swActive ? "Active" : "Inactive"}
+            </span>
+          </div>
+
+          {/* Persistent storage */}
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+            <div className="sm:pr-6">
+              <p className="text-sm font-bold text-[var(--text-primary)]">Persistent storage</p>
+              <p className="text-[11px] text-[var(--text-muted)] mt-1 leading-relaxed">
+                Asks the browser not to evict your workspace when the disk fills up. Clearing
+                &ldquo;cookies and other site data&rdquo; still deletes it — clearing only the cache does not.
+              </p>
+            </div>
+            {storage === "granted" ? (
+              <span className="shrink-0 px-2 py-1 text-[10px] font-bold uppercase tracking-wide rounded-md bg-emerald-500/10 text-emerald-500">
+                Granted
+              </span>
+            ) : (
+              <button
+                onClick={handleProtectStorage}
+                disabled={storage === "unsupported"}
+                className="shrink-0 px-3 py-1.5 text-[11px] font-semibold bg-[var(--bg-sidebar)] border border-[var(--border-light)] rounded-md text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-active)] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {storage === "unsupported" ? "Not supported" : "Protect storage"}
+              </button>
+            )}
+          </div>
+
+          {/* Automatic backup */}
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+            <div className="sm:pr-6">
+              <p className="text-sm font-bold text-[var(--text-primary)]">Automatic backup</p>
+              <p className="text-[11px] text-[var(--text-muted)] mt-1 leading-relaxed">
+                {backupName
+                  ? `Every change is written to ${backupName}, including uploaded files. Point it at a synced folder (Dropbox, iCloud, OneDrive) and your data survives anything this browser does.`
+                  : "Pick a file once and every change is written to it, including uploaded files. Point it at a synced folder and your data survives anything this browser does."}
+              </p>
+              {lastBackup && (
+                <p className="text-[10px] text-[var(--text-muted)] mt-1">
+                  Last backup: {new Date(lastBackup).toLocaleString()}
+                </p>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {backupName ? (
+                <>
+                  <button
+                    onClick={handleBackupNow}
+                    className="px-3 py-1.5 text-[11px] font-semibold bg-[var(--text-primary)] text-[var(--bg-primary)] rounded-md hover:opacity-90 transition-colors cursor-pointer"
+                  >
+                    Back up now
+                  </button>
+                  <button
+                    onClick={handleDisableBackup}
+                    className="px-3 py-1.5 text-[11px] font-semibold bg-[var(--bg-sidebar)] border border-[var(--border-light)] rounded-md text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-active)] transition-colors cursor-pointer"
+                  >
+                    Turn off
+                  </button>
+                </>
+              ) : (
+                <button
+                  onClick={handleChooseBackup}
+                  disabled={!backupSupported}
+                  className="px-3 py-1.5 text-[11px] font-semibold bg-[var(--bg-sidebar)] border border-[var(--border-light)] rounded-md text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-active)] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {backupSupported ? "Choose backup file" : "Not supported here"}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {!backupSupported && (
+            <p className="text-[10px] text-[var(--text-muted)] leading-relaxed">
+              This browser can&apos;t write to a file directly (Chrome and Edge can). Use
+              &ldquo;Export Workspace Data&rdquo; below to keep a backup by hand.
+            </p>
+          )}
+          {backupMessage && (
+            <p className="text-[10px] text-[var(--text-secondary)] font-semibold">{backupMessage}</p>
+          )}
+        </div>
+
+        {/* 4. Database Backup & Restore */}
         <div className="bg-[var(--bg-surface)] border border-[var(--border-light)] rounded-[var(--radius-lg)] p-6 space-y-4 shadow-xs">
           <div className="flex items-center space-x-2.5 pb-2 border-b border-[var(--border-light)]">
-            <HardDrive className="w-4 h-4 text-cyan-500" />
+            <HardDrive className="w-4 h-4 text-[var(--text-muted)]" />
             <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--text-primary)]">Data Backup</h2>
           </div>
 
@@ -306,7 +464,7 @@ export default function SettingsPage() {
           )}
         </div>
 
-        {/* 3. Dangerous resetting area */}
+        {/* Danger Zone */}
         <div className="bg-[var(--bg-surface)] border border-rose-500/20 rounded-[var(--radius-lg)] p-6 space-y-4 shadow-xs">
           <div className="flex items-center space-x-2.5 pb-2 border-b border-rose-500/10">
             <ShieldAlert className="w-4 h-4 text-rose-500" />
@@ -314,38 +472,34 @@ export default function SettingsPage() {
           </div>
 
           <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
-            Resetting your workspace will completely wipe all local notes, uploaded files, Pomodoro records, and tasks. Default seed variables will overwrite database states.
+            Resetting your workspace will permanently wipe all local notes, files, tasks, and focus records. This cannot be undone.
           </p>
 
-          <button
-            onClick={() => {
-              if (confirm("Are you absolutely sure you want to reset your database? This action cannot be undone.")) {
-                resetDatabase();
-                window.location.href = "/";
-              }
-            }}
-            className="flex items-center space-x-1.5 px-4 py-2 text-xs font-bold bg-rose-500/10 hover:bg-rose-500 text-rose-500 hover:text-white rounded-md transition-colors cursor-pointer"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>Reset Local Database</span>
-          </button>
-          
-          <div className="pt-4 border-t border-rose-500/10 flex flex-col sm:flex-row gap-3">
+          <div className="flex flex-col sm:flex-row gap-3 pt-2">
             <button
-              onClick={handleLogout}
-              className="flex items-center justify-center space-x-1.5 px-4 py-2 text-xs font-bold bg-[var(--bg-sidebar)] border border-[var(--border-light)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-active)] rounded-md transition-colors cursor-pointer w-full sm:w-auto"
+              onClick={async () => {
+                if (!confirm("Are you absolutely sure you want to reset your workspace? This action cannot be undone.")) return;
+                // Wait for the stored file bytes to be deleted before reloading.
+                await resetDatabase();
+                window.location.href = "/dashboard";
+              }}
+              className="flex items-center space-x-1.5 px-4 py-2 text-xs font-bold bg-rose-500/10 hover:bg-rose-500 text-rose-500 hover:text-white rounded-md transition-colors cursor-pointer"
             >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Log Out</span>
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Reset Local Workspace</span>
             </button>
 
             <button
-              onClick={handleDeleteAccount}
-              disabled={isDeleting}
-              className="flex items-center justify-center space-x-1.5 px-4 py-2 text-xs font-bold bg-rose-500 hover:bg-rose-600 text-white disabled:opacity-50 rounded-md transition-colors cursor-pointer w-full sm:w-auto"
+              onClick={() => {
+                if (confirm("Log out of your profile? Your data will remain on this device, but you will need to set up your name and avatar again on next visit.")) {
+                  logout();
+                  window.location.href = "/";
+                }
+              }}
+              className="flex items-center space-x-1.5 px-4 py-2 text-xs font-bold bg-[var(--bg-sidebar)] border border-[var(--border-light)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-active)] rounded-md transition-colors cursor-pointer"
             >
-              <UserX className="w-3.5 h-3.5" />
-              <span>{isDeleting ? "Deleting..." : "Permanently Delete Account"}</span>
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Log Out</span>
             </button>
           </div>
         </div>

@@ -1,17 +1,36 @@
 {
   "name": "monospace",
   "version": "0.1.0",
-  "private": true,
+  "private": false,
+  "description": "A quiet, local-first study workspace: notes, PDFs, tasks, planner and a focus timer, stored on your device.",
+  "license": "MIT",
+  "author": "TheDeductor",
+  "homepage": "https://github.com/TheDeductor/monospace#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TheDeductor/monospace.git"
+  },
+  "bugs": {
+    "url": "https://github.com/TheDeductor/monospace/issues"
+  },
+  "keywords": [
+    "study",
+    "notes",
+    "pdf-reader",
+    "focus-timer",
+    "planner",
+    "local-first",
+    "offline",
+    "pwa",
+    "nextjs"
+  ],
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint",
-    "postinstall": "prisma generate"
+    "lint": "eslint"
   },
   "dependencies": {
-    "@supabase/ssr": "^0.12.0",
-    "@supabase/supabase-js": "^2.108.1",
     "canvas-confetti": "^1.9.4",
     "idb-keyval": "^6.2.5",
     "lucide-react": "^1.17.0",
@@ -22,17 +41,13 @@
     "zustand": "^5.0.14"
   },
   "devDependencies": {
-    "@netlify/plugin-nextjs": "^5.9.4",
-    "@prisma/client": "^6.19.3",
     "@tailwindcss/postcss": "^4",
     "@types/canvas-confetti": "^1.9.0",
     "@types/node": "^20",
-    "@types/pdfjs-dist": "^2.10.377",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
     "eslint-config-next": "16.2.7",
-    "prisma": "^6.19.3",
     "tailwindcss": "^4",
     "typescript": "^5"
   }

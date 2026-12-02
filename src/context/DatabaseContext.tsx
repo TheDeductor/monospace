@@ -2,12 +2,67 @@
 
 import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
-import { createClient } from "@/utils/supabase/client";
+import type { StateStorage } from "zustand/middleware";
+import { get as idbGet, set as idbSet, del as idbDel } from "idb-keyval";
+
+// ---------------------------------------------------------------------------
+// Stable local device ID – generated once, reused forever.
+// Kept on all entity types so the schema is forward-compatible with opt-in
+// cloud sync in a future version.
+// ---------------------------------------------------------------------------
+const getOrCreateDeviceId = (): string => {
+  const KEY = "monospace_device_id";
+  if (typeof window === "undefined") return "server";
+  const existing = localStorage.getItem(KEY);
+  if (existing) return existing;
+  const id = crypto.randomUUID();
+  localStorage.setItem(KEY, id);
+  return id;
+};
+
+const generateId = () => crypto.randomUUID();
+
+/**
+ * Key under which the whole workspace payload is persisted (IndexedDB via
+ * idb-keyval). Exported so backup/restore writes to the exact same place the
+ * store reads from.
+ */
+export const DB_STORAGE_KEY = "monospace_db";
+
+/**
+ * Mirrors the theme into localStorage so the inline script in the root layout can
+ * apply it before first paint (the store itself hydrates from IndexedDB too late).
+ */
+const THEME_HINT_KEY = "monospace_theme";
+
+const applyTheme = (theme: "light" | "dark") => {
+  if (typeof document === "undefined") return;
+  document.documentElement.setAttribute("data-theme", theme);
+  try {
+    localStorage.setItem(THEME_HINT_KEY, theme);
+  } catch {
+    // Storage unavailable — the attribute is still applied for this session.
+  }
+};
+
+/** Roll a recurring task's due date forward to its next occurrence. */
+const advanceDate = (dateKey: string, recurrence: "daily" | "weekly") => {
+  const [y, m, d] = dateKey.split("-").map(Number);
+  if (!y || !m || !d) return dateKey;
+  const date = new Date(y, m - 1, d);
+  date.setDate(date.getDate() + (recurrence === "daily" ? 1 : 7));
+  const mm = String(date.getMonth() + 1).padStart(2, "0");
+  const dd = String(date.getDate()).padStart(2, "0");
+  return `${date.getFullYear()}-${mm}-${dd}`;
+};
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
 
 export interface User {
   id: string;
   name: string;
-  email?: string;
   avatarColor: string;
   theme: "light" | "dark";
   createdAt: string;
@@ -34,6 +89,7 @@ export interface FileEntry {
   id: string;
   userId: string;
   name: string;
+  /** blob: URL (revoked on reload) or empty string – actual bytes live in IndexedDB keyed by id */
   url: string;
   size: number;
   type: "pdf" | "image" | "document" | "other";
@@ -42,7 +98,6 @@ export interface FileEntry {
   isFavorite: boolean;
   lastOpenedAt: string;
   createdAt: string;
-  isUploading?: boolean;
 }
 
 export interface Note {
@@ -96,6 +151,7 @@ export interface PlannerEvent {
   id: string;
   userId: string;
   title: string;
+  description?: string;
   date: string;
   startTime: string;
   endTime: string;
@@ -105,9 +161,12 @@ export interface PlannerEvent {
   createdAt: string;
 }
 
+// ---------------------------------------------------------------------------
+// State + Actions interfaces
+// ---------------------------------------------------------------------------
+
 interface DatabaseState {
   user: User | null;
-  isAuthLoaded: boolean;
   subjects: Subject[];
   folders: Folder[];
   files: FileEntry[];
@@ -120,26 +179,39 @@ interface DatabaseState {
 }
 
 interface DatabaseActions {
-  setUserSession: (sessionUser: any | null) => void;
-  initializeAuthListener: () => void;
-  login: (name: string, avatarColor: string, initialSubjects: string[]) => void;
-  logout: () => void;
+  /** Create or update the local user profile */
+  setProfile: (name: string, avatarColor: string, initialSubjects?: string[]) => void;
+  /** Change global UI theme */
   setTheme: (theme: "light" | "dark") => void;
+  /** Set active subject filter */
   setActiveSubjectId: (id: string | null) => void;
-  
+  /** Wipe everything – used by Reset and first-run. Also deletes stored file bytes. */
+  resetDatabase: () => Promise<void>;
+  /** Clear the user profile so the FirstRunModal shows again on next visit. */
+  logout: () => void;
+
   // Subject CRUD
-  addSubject: (name: string, color: string) => void;
+  addSubject: (name: string, color: string) => Subject;
   deleteSubject: (id: string) => void;
 
   // Folder CRUD
   addFolder: (name: string, parentId: string | null, subjectId: string | null) => void;
   deleteFolder: (id: string) => void;
 
-  // File CRUD
-  addFile: (name: string, size: number, type: FileEntry["type"], folderId: string | null, subjectId: string | null, fileData: File | Blob) => Promise<void>;
+  // File CRUD (actual bytes stored separately in IndexedDB)
+  addFile: (
+    name: string,
+    size: number,
+    type: FileEntry["type"],
+    folderId: string | null,
+    subjectId: string | null,
+    fileData: File | Blob
+  ) => Promise<string>; // returns new file id
   updateFile: (id: string, updates: Partial<FileEntry>) => void;
   deleteFile: (id: string) => Promise<void>;
   toggleFavoriteFile: (id: string) => void;
+  /** Retrieve the raw blob for a file from IndexedDB */
+  getFileBlob: (id: string) => Promise<Blob | undefined>;
 
   // Note CRUD
   addNote: (title: string, content: string, folderId: string | null, subjectId: string | null) => Note;
@@ -148,13 +220,26 @@ interface DatabaseActions {
   toggleFavoriteNote: (id: string) => void;
 
   // Task CRUD
-  addTask: (title: string, description: string, dueDate: string, priority: Task["priority"], recurrence: Task["recurrence"], subjectId: string | null) => Task;
+  addTask: (
+    title: string,
+    description: string,
+    dueDate: string,
+    priority: Task["priority"],
+    recurrence: Task["recurrence"],
+    subjectId: string | null
+  ) => Task;
   updateTask: (id: string, updates: Partial<Task>) => void;
   deleteTask: (id: string) => void;
   reorderTasks: (taskId: string, targetTaskId: string) => void;
 
   // Resource CRUD
-  addResource: (title: string, url: string, description: string, type: Resource["type"], subjectId: string | null) => void;
+  addResource: (
+    title: string,
+    url: string,
+    description: string,
+    type: Resource["type"],
+    subjectId: string | null
+  ) => void;
   updateResource: (id: string, updates: Partial<Resource>) => void;
   deleteResource: (id: string) => void;
 
@@ -162,20 +247,45 @@ interface DatabaseActions {
   addFocusSeconds: (subjectId: string | null, seconds: number) => void;
 
   // Planner Events
-  addPlannerEvent: (title: string, date: string, startTime: string, endTime: string, color: string, subjectId: string | null, taskId: string | null) => PlannerEvent;
+  addPlannerEvent: (
+    title: string,
+    date: string,
+    startTime: string,
+    endTime: string,
+    color: string,
+    subjectId: string | null,
+    taskId: string | null,
+    description?: string
+  ) => PlannerEvent;
   updatePlannerEvent: (id: string, updates: Partial<PlannerEvent>) => void;
   deletePlannerEvent: (id: string) => void;
-  
-  // Clear Database
-  resetDatabase: () => void;
-  
-  // Cloud Restore
-  restoreFromCloud: (data: any) => void;
 }
 
+// ---------------------------------------------------------------------------
+// idb-keyval storage adapter for Zustand persist
+// ---------------------------------------------------------------------------
+
+const idbStateStorage: StateStorage = {
+  getItem: async (key: string): Promise<string | null> => {
+    const val = await idbGet<string>(key);
+    return val ?? null;
+  },
+  setItem: async (key: string, value: string): Promise<void> => {
+    await idbSet(key, value);
+  },
+  removeItem: async (key: string): Promise<void> => {
+    await idbDel(key);
+  },
+};
+
+const idbStorage = createJSONStorage<any>(() => idbStateStorage); // eslint-disable-line @typescript-eslint/no-explicit-any
+
+
+// ---------------------------------------------------------------------------
+// Empty / initial state
+// ---------------------------------------------------------------------------
 const EMPTY_STATE: DatabaseState = {
   user: null,
-  isAuthLoaded: false,
   subjects: [],
   folders: [],
   files: [],
@@ -187,307 +297,230 @@ const EMPTY_STATE: DatabaseState = {
   activeSubjectId: null,
 };
 
-const generateId = (prefix: string) => `${prefix}-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
-
-// Track in-flight uploads so they can be cancelled if the file is deleted mid-upload.
-// Maps file ID → { blobUrl, cancelled }
-const activeUploads = new Map<string, { blobUrl: string; cancelled: boolean }>();
-
+// ---------------------------------------------------------------------------
+// Store
+// ---------------------------------------------------------------------------
 export const useDatabase = create<DatabaseState & DatabaseActions>()(
   persist(
     (set, get) => ({
       ...EMPTY_STATE,
 
-      setUserSession: (sessionUser) => set((state) => {
-        if (!sessionUser) {
-          return { ...EMPTY_STATE, isAuthLoaded: true };
-        }
-        
-        // If it's a new user id, we start fresh (as requested)
-        if (state.user && state.user.id !== sessionUser.id) {
-          return {
-            ...EMPTY_STATE,
-            isAuthLoaded: true,
-            user: {
-              id: sessionUser.id,
-              name: sessionUser.user_metadata?.name || sessionUser.email?.split("@")[0] || "User",
-              email: sessionUser.email,
-              avatarColor: sessionUser.user_metadata?.avatar_color || "#00c9c8",
-              theme: "light",
-              createdAt: sessionUser.created_at,
+      setProfile: (name, avatarColor, initialSubjects = []) =>
+        set((state) => {
+          const userId = state.user?.id || getOrCreateDeviceId();
+          const newSubjects = [...state.subjects];
+          for (const subName of initialSubjects) {
+            if (subName.trim()) {
+              newSubjects.push({
+                id: generateId(),
+                userId,
+                name: subName.trim(),
+                color: ["#00c9c8", "#8b5cf6", "#ec4899", "#f59e0b", "#3b82f6", "#10b981"][
+                  Math.floor(Math.random() * 6)
+                ],
+                createdAt: new Date().toISOString(),
+              });
             }
+          }
+          return {
+            user: {
+              id: userId,
+              name: name.trim() || state.user?.name || "Student",
+              avatarColor,
+              theme: state.user?.theme ?? "light",
+              createdAt: state.user?.createdAt ?? new Date().toISOString(),
+            },
+            subjects: newSubjects,
           };
-        }
+        }),
 
-        return {
-          user: {
-            id: sessionUser.id,
-            name: sessionUser.user_metadata?.name || state.user?.name || sessionUser.email?.split("@")[0] || "User",
-            email: sessionUser.email,
-            avatarColor: sessionUser.user_metadata?.avatar_color || state.user?.avatarColor || "#00c9c8",
-            theme: state.user?.theme || "light",
-            createdAt: sessionUser.created_at || state.user?.createdAt || new Date().toISOString(),
-          },
-          isAuthLoaded: true,
-        };
-      }),
-
-      initializeAuthListener: () => {
-        const supabase = createClient();
-        
-        const fetchAndRestore = async (user: any) => {
-           if (user) {
-             try {
-               const res = await fetch("/api/sync");
-               if (res.ok) {
-                 const data = await res.json();
-                 // If local state is empty, or we want to force restore
-                 const currentState = useDatabase.getState();
-                 if (currentState.subjects.length === 0 && currentState.notes.length === 0 && currentState.tasks.length === 0) {
-                   useDatabase.getState().restoreFromCloud(data);
-                 }
-               }
-             } catch(err) { console.error(err); }
-           }
-        };
-
-        // Get initial session
-        supabase.auth.getSession().then(({ data: { session } }) => {
-          if (session?.user) {
-            useDatabase.getState().setUserSession(session.user);
-            fetchAndRestore(session.user);
-          } else {
-            useDatabase.getState().setUserSession(null);
-          }
-        });
-
-        // Listen for changes
-        supabase.auth.onAuthStateChange((_event, session) => {
-          useDatabase.getState().setUserSession(session?.user || null);
-          if (session?.user) {
-            fetchAndRestore(session.user);
-          }
-        });
-      },
-
-      login: (name, avatarColor, initialSubjects) => set((state) => {
-        // This is now used mostly to scaffold initial subjects after signup
-        const userId = state.user?.id || generateId("usr");
-        const newSubjectsList = [...state.subjects];
-        initialSubjects.forEach((subName) => {
-          if (subName.trim()) {
-            newSubjectsList.push({
-              id: generateId("sub"),
-              userId,
-              name: subName.trim(),
-              color: ["#00c9c8", "#8b5cf6", "#ec4899", "#f59e0b", "#3b82f6"][Math.floor(Math.random() * 5)],
-              createdAt: new Date().toISOString(),
-            });
-          }
-        });
-
-        return {
-          user: state.user ? { ...state.user, name, avatarColor } : {
-            id: userId,
-            name,
-            avatarColor,
-            theme: "light",
-            createdAt: new Date().toISOString(),
-          },
-          subjects: newSubjectsList,
-        };
-      }),
-
-      logout: async () => {
-        const supabase = createClient();
-        await supabase.auth.signOut();
-        set({ ...EMPTY_STATE, isAuthLoaded: true });
-      },
+      /** Alias kept so existing callers (settings page) don't break */
+      login: (name: string, avatarColor: string, initialSubjects: string[]) =>
+        (get() as DatabaseActions & DatabaseState).setProfile(name, avatarColor, initialSubjects),
 
       setTheme: (theme) => {
-        if (typeof document !== "undefined") {
-          document.documentElement.setAttribute("data-theme", theme);
-        }
-        set((state) => {
-          if (!state.user) return {};
-          return { user: { ...state.user, theme } };
-        });
+        applyTheme(theme);
+        set((state) => (state.user ? { user: { ...state.user, theme } } : {}));
       },
 
       setActiveSubjectId: (id) => set({ activeSubjectId: id }),
 
-      addSubject: (name, color) => set((state) => ({
-        subjects: [...state.subjects, {
-          id: generateId("sub"),
-          userId: state.user?.id || "unknown",
+      resetDatabase: async () => {
+        const storedFiles = get().files;
+        set({ ...EMPTY_STATE });
+        await Promise.all(
+          storedFiles.map(async (file) => {
+            if (file.url?.startsWith("blob:")) URL.revokeObjectURL(file.url);
+            try {
+              await idbDel(`file-blob-${file.id}`);
+            } catch {
+              // Best effort — a failed delete must not block the reset.
+            }
+          })
+        );
+      },
+
+      /** Clear the user profile so the FirstRunModal shows again on next visit. */
+      logout: () =>
+        set((state) => ({ ...state, user: null })),
+
+      // ----- Subjects -----
+      addSubject: (name, color) => {
+        const userId = get().user?.id || getOrCreateDeviceId();
+        const subject: Subject = {
+          id: generateId(),
+          userId,
           name,
           color,
           createdAt: new Date().toISOString(),
-        }]
-      })),
-
-      deleteSubject: (id) => set((state) => ({
-        subjects: state.subjects.filter(s => s.id !== id),
-        notes: state.notes.map(n => (n.subjectId === id ? { ...n, subjectId: null } : n)),
-        tasks: state.tasks.map(t => (t.subjectId === id ? { ...t, subjectId: null } : t)),
-        files: state.files.map(f => (f.subjectId === id ? { ...f, subjectId: null } : f)),
-        resources: state.resources.map(r => (r.subjectId === id ? { ...r, subjectId: null } : r)),
-        activeSubjectId: state.activeSubjectId === id ? null : state.activeSubjectId,
-      })),
-
-      addFolder: (name, parentId, subjectId) => set((state) => ({
-        folders: [...state.folders, {
-          id: generateId("fold"),
-          userId: state.user?.id || "unknown",
-          name,
-          parentId,
-          subjectId,
-          createdAt: new Date().toISOString(),
-        }]
-      })),
-
-      deleteFolder: (id) => set((state) => {
-        const idsToDelete = new Set<string>([id]);
-        let changed = true;
-        while (changed) {
-          changed = false;
-          for (const f of state.folders) {
-            if (f.parentId && idsToDelete.has(f.parentId) && !idsToDelete.has(f.id)) {
-              idsToDelete.add(f.id);
-              changed = true;
-            }
-          }
-        }
-        return {
-          folders: state.folders.filter(f => !idsToDelete.has(f.id)),
-          files: state.files.map(file => (file.folderId && idsToDelete.has(file.folderId) ? { ...file, folderId: null } : file)),
-          notes: state.notes.map(note => (note.folderId && idsToDelete.has(note.folderId) ? { ...note, folderId: null } : note)),
         };
-      }),
-
-      addFile: async (name, size, type, folderId, subjectId, fileData) => {
-        const id = generateId("file");
-        const state = get();
-        const userId = state.user?.id || "unknown";
-
-        const sanitizedName = encodeURIComponent(name.replace(/[^a-zA-Z0-9.-]/g, "_"));
-
-        // Create a local blob URL immediately so the file is viewable right away
-        // without waiting for the cloud upload to complete.
-        const localBlobUrl = (fileData instanceof File || fileData instanceof Blob)
-          ? URL.createObjectURL(fileData)
-          : "";
-
-        // Register this upload so deleteFile can cancel it if needed
-        const uploadEntry = { blobUrl: localBlobUrl, cancelled: false };
-        activeUploads.set(id, uploadEntry);
-
-        set((state) => ({
-          files: [...state.files, {
-            id,
-            userId,
-            name,
-            url: localBlobUrl,   // viewable instantly
-            size,
-            type,
-            folderId,
-            subjectId,
-            isFavorite: false,
-            lastOpenedAt: new Date().toISOString(),
-            createdAt: new Date().toISOString(),
-            isUploading: true,   // still uploading in background
-          }]
-        }));
-
-        // Background upload — does NOT block the UI
-        if (fileData instanceof File || fileData instanceof Blob) {
-          const supabase = createClient();
-          const filePath = `${userId}/${id}-${sanitizedName}`;
-          
-          const { data, error } = await supabase.storage
-            .from('monospace-files')
-            .upload(filePath, fileData, { upsert: true });
-
-          // If the file was deleted while we were uploading, clean up and bail
-          if (uploadEntry.cancelled) {
-            activeUploads.delete(id);
-            // If the upload succeeded anyway, remove the orphaned cloud file
-            if (data) {
-              supabase.storage.from('monospace-files').remove([filePath]).catch(() => {});
-            }
-            return;
-          }
-
-          if (error) {
-            console.error("Upload failed", error);
-            if (localBlobUrl) URL.revokeObjectURL(localBlobUrl);
-            set((state) => ({ files: state.files.filter(f => f.id !== id) }));
-          } else if (data) {
-            const { data: publicUrlData } = supabase.storage
-              .from('monospace-files')
-              .getPublicUrl(filePath);
-
-            // Swap the local blob URL with the real cloud URL
-            if (localBlobUrl) URL.revokeObjectURL(localBlobUrl);
-            set((state) => ({
-              files: state.files.map(f =>
-                f.id === id
-                  ? { ...f, url: publicUrlData.publicUrl, isUploading: false }
-                  : f
-              )
-            }));
-          }
-
-          activeUploads.delete(id);
-        }
+        set((state) => ({ subjects: [...state.subjects, subject] }));
+        return subject;
       },
 
-      updateFile: (id, updates) => set((state) => ({
-        files: state.files.map(f => f.id === id ? { ...f, ...updates } : f)
-      })),
+      deleteSubject: (id) =>
+        set((state) => {
+          const folderIds = new Set(
+            state.folders.filter((f) => f.subjectId === id).map((f) => f.id)
+          );
+          const clearFolder = (folderId: string | null) =>
+            folderId && folderIds.has(folderId) ? null : folderId;
+
+          return {
+            subjects: state.subjects.filter((s) => s.id !== id),
+            // The subject's folders go with it; their contents survive at root.
+            folders: state.folders.filter((f) => f.subjectId !== id),
+            notes: state.notes.map((n) => {
+              const folderId = clearFolder(n.folderId);
+              if (n.subjectId !== id && folderId === n.folderId) return n;
+              return { ...n, subjectId: n.subjectId === id ? null : n.subjectId, folderId };
+            }),
+            tasks: state.tasks.map((t) => (t.subjectId === id ? { ...t, subjectId: null } : t)),
+            files: state.files.map((f) => {
+              const folderId = clearFolder(f.folderId);
+              if (f.subjectId !== id && folderId === f.folderId) return f;
+              return { ...f, subjectId: f.subjectId === id ? null : f.subjectId, folderId };
+            }),
+            resources: state.resources.map((r) =>
+              r.subjectId === id ? { ...r, subjectId: null } : r
+            ),
+            focusLogs: state.focusLogs.map((l) =>
+              l.subjectId === id ? { ...l, subjectId: null } : l
+            ),
+            plannerEvents: state.plannerEvents.map((e) =>
+              e.subjectId === id ? { ...e, subjectId: null } : e
+            ),
+            activeSubjectId: state.activeSubjectId === id ? null : state.activeSubjectId,
+          };
+        }),
+
+      // ----- Folders -----
+      addFolder: (name, parentId, subjectId) =>
+        set((state) => ({
+          folders: [
+            ...state.folders,
+            {
+              id: generateId(),
+              userId: state.user?.id || getOrCreateDeviceId(),
+              name,
+              parentId,
+              subjectId,
+              createdAt: new Date().toISOString(),
+            },
+          ],
+        })),
+
+      deleteFolder: (id) =>
+        set((state) => {
+          const idsToDelete = new Set<string>([id]);
+          let changed = true;
+          while (changed) {
+            changed = false;
+            for (const f of state.folders) {
+              if (f.parentId && idsToDelete.has(f.parentId) && !idsToDelete.has(f.id)) {
+                idsToDelete.add(f.id);
+                changed = true;
+              }
+            }
+          }
+          return {
+            folders: state.folders.filter((f) => !idsToDelete.has(f.id)),
+            files: state.files.map((file) =>
+              file.folderId && idsToDelete.has(file.folderId)
+                ? { ...file, folderId: null }
+                : file
+            ),
+            notes: state.notes.map((note) =>
+              note.folderId && idsToDelete.has(note.folderId)
+                ? { ...note, folderId: null }
+                : note
+            ),
+          };
+        }),
+
+      // ----- Files -----
+      addFile: async (name, size, type, folderId, subjectId, fileData) => {
+        const id = generateId();
+        const userId = get().user?.id || getOrCreateDeviceId();
+
+        // Store bytes in IndexedDB (no size limit)
+        await idbSet(`file-blob-${id}`, fileData);
+
+        // Create an ephemeral blob URL for the current session
+        const blobUrl = URL.createObjectURL(fileData);
+
+        set((state) => ({
+          files: [
+            ...state.files,
+            {
+              id,
+              userId,
+              name,
+              url: blobUrl,
+              size,
+              type,
+              folderId,
+              subjectId,
+              isFavorite: false,
+              lastOpenedAt: new Date().toISOString(),
+              createdAt: new Date().toISOString(),
+            },
+          ],
+        }));
+
+        return id;
+      },
+
+      getFileBlob: async (id) => {
+        return idbGet<Blob>(`file-blob-${id}`);
+      },
+
+      updateFile: (id, updates) =>
+        set((state) => ({
+          files: state.files.map((f) => (f.id === id ? { ...f, ...updates } : f)),
+        })),
 
       deleteFile: async (id) => {
-        const state = get();
-        const fileToDelete = state.files.find(f => f.id === id);
-
-        // Cancel any in-progress upload for this file
-        const uploadEntry = activeUploads.get(id);
-        if (uploadEntry) {
-          uploadEntry.cancelled = true;
-          if (uploadEntry.blobUrl) URL.revokeObjectURL(uploadEntry.blobUrl);
-          activeUploads.delete(id);
-        }
-        
-        set((state) => ({
-          files: state.files.filter(f => f.id !== id)
-        }));
-
-        // Only try to delete from cloud if the URL is a real cloud URL (not a blob:)
-        if (fileToDelete?.url && !fileToDelete.url.startsWith('blob:')) {
-          const supabase = createClient();
-          try {
-            const urlObj = new URL(fileToDelete.url);
-            const pathParts = urlObj.pathname.split('/monospace-files/');
-            if (pathParts.length > 1) {
-              const filePath = pathParts[1];
-              await supabase.storage.from('monospace-files').remove([filePath]);
-            }
-          } catch(e) {
-            console.error("Invalid URL format for delete", e);
-          }
-        }
+        const file = get().files.find((f) => f.id === id);
+        // Revoke ephemeral blob URL if still alive
+        if (file?.url?.startsWith("blob:")) URL.revokeObjectURL(file.url);
+        // Remove bytes from IndexedDB
+        await idbDel(`file-blob-${id}`);
+        set((state) => ({ files: state.files.filter((f) => f.id !== id) }));
       },
 
-      toggleFavoriteFile: (id) => set((state) => ({
-        files: state.files.map(f => (f.id === id ? { ...f, isFavorite: !f.isFavorite } : f)),
-      })),
+      toggleFavoriteFile: (id) =>
+        set((state) => ({
+          files: state.files.map((f) => (f.id === id ? { ...f, isFavorite: !f.isFavorite } : f)),
+        })),
 
+      // ----- Notes -----
       addNote: (title, content, folderId, subjectId) => {
-        let newNote: Note;
+        let newNote!: Note;
         set((state) => {
           newNote = {
-            id: generateId("note"),
-            userId: state.user?.id || "unknown",
+            id: generateId(),
+            userId: state.user?.id || getOrCreateDeviceId(),
             title,
             content,
             folderId,
@@ -498,27 +531,33 @@ export const useDatabase = create<DatabaseState & DatabaseActions>()(
           };
           return { notes: [newNote, ...state.notes] };
         });
-        return newNote!;
+        return newNote;
       },
 
-      updateNote: (id, updates) => set((state) => ({
-        notes: state.notes.map(n => (n.id === id ? { ...n, ...updates, lastOpenedAt: new Date().toISOString() } : n)),
-      })),
+      updateNote: (id, updates) =>
+        set((state) => ({
+          notes: state.notes.map((n) =>
+            n.id === id ? { ...n, ...updates, lastOpenedAt: new Date().toISOString() } : n
+          ),
+        })),
 
-      deleteNote: (id) => set((state) => ({
-        notes: state.notes.filter(n => n.id !== id)
-      })),
+      deleteNote: (id) =>
+        set((state) => ({ notes: state.notes.filter((n) => n.id !== id) })),
 
-      toggleFavoriteNote: (id) => set((state) => ({
-        notes: state.notes.map(n => (n.id === id ? { ...n, isFavorite: !n.isFavorite } : n)),
-      })),
+      toggleFavoriteNote: (id) =>
+        set((state) => ({
+          notes: state.notes.map((n) =>
+            n.id === id ? { ...n, isFavorite: !n.isFavorite } : n
+          ),
+        })),
 
+      // ----- Tasks -----
       addTask: (title, description, dueDate, priority, recurrence, subjectId) => {
-        let newTask: Task;
+        let newTask!: Task;
         set((state) => {
           newTask = {
-            id: generateId("task"),
-            userId: state.user?.id || "unknown",
+            id: generateId(),
+            userId: state.user?.id || getOrCreateDeviceId(),
             title,
             description,
             dueDate,
@@ -531,68 +570,93 @@ export const useDatabase = create<DatabaseState & DatabaseActions>()(
           };
           return { tasks: [newTask, ...state.tasks] };
         });
-        return newTask!;
+        return newTask;
       },
 
-      updateTask: (id, updates) => set((state) => ({
-        tasks: state.tasks.map(t => (t.id === id ? { ...t, ...updates } : t)),
-      })),
+      updateTask: (id, updates) =>
+        set((state) => ({
+          tasks: state.tasks.map((t) => {
+            if (t.id !== id) return t;
+            const next = { ...t, ...updates };
+            // A recurring task never stays done: completing it rolls the due date
+            // forward and reopens it.
+            if (updates.status === "completed" && next.recurrence !== "none" && next.dueDate) {
+              next.dueDate = advanceDate(next.dueDate, next.recurrence);
+              next.status = "todo";
+            }
+            return next;
+          }),
+        })),
 
-      deleteTask: (id) => set((state) => ({
-        tasks: state.tasks.filter(t => t.id !== id)
-      })),
+      deleteTask: (id) =>
+        set((state) => ({ tasks: state.tasks.filter((t) => t.id !== id) })),
 
-      reorderTasks: (taskId, targetTaskId) => set((state) => {
-        const oldIndex = state.tasks.findIndex(t => t.id === taskId);
-        const newIndex = state.tasks.findIndex(t => t.id === targetTaskId);
-        if (oldIndex === -1 || newIndex === -1) return state;
-        
-        const newTasks = [...state.tasks];
-        const [movedTask] = newTasks.splice(oldIndex, 1);
-        newTasks.splice(newIndex, 0, movedTask);
-        return { tasks: newTasks };
-      }),
+      reorderTasks: (taskId, targetTaskId) =>
+        set((state) => {
+          const oldIndex = state.tasks.findIndex((t) => t.id === taskId);
+          const newIndex = state.tasks.findIndex((t) => t.id === targetTaskId);
+          if (oldIndex === -1 || newIndex === -1) return state;
+          // This array is global: reordering across subjects would reshuffle the
+          // other subject's list too, so keep drag-reorder within one subject.
+          if (state.tasks[oldIndex].subjectId !== state.tasks[newIndex].subjectId) return state;
+          const newTasks = [...state.tasks];
+          const [moved] = newTasks.splice(oldIndex, 1);
+          newTasks.splice(newIndex, 0, moved);
+          return { tasks: newTasks };
+        }),
 
-      addResource: (title, url, description, type, subjectId) => set((state) => ({
-        resources: [{
-          id: generateId("res"),
-          userId: state.user?.id || "unknown",
-          title,
-          url,
-          description,
-          type,
-          subjectId,
-          isFavorite: false,
-          status: "none",
-          createdAt: new Date().toISOString(),
-        }, ...state.resources]
-      })),
+      // ----- Resources -----
+      addResource: (title, url, description, type, subjectId) =>
+        set((state) => ({
+          resources: [
+            {
+              id: generateId(),
+              userId: state.user?.id || getOrCreateDeviceId(),
+              title,
+              url,
+              description,
+              type,
+              subjectId,
+              isFavorite: false,
+              status: "none",
+              createdAt: new Date().toISOString(),
+            },
+            ...state.resources,
+          ],
+        })),
 
-      updateResource: (id, updates) => set((state) => ({
-        resources: state.resources.map(r => (r.id === id ? { ...r, ...updates } : r)),
-      })),
+      updateResource: (id, updates) =>
+        set((state) => ({
+          resources: state.resources.map((r) => (r.id === id ? { ...r, ...updates } : r)),
+        })),
 
-      deleteResource: (id) => set((state) => ({
-        resources: state.resources.filter(r => r.id !== id)
-      })),
+      deleteResource: (id) =>
+        set((state) => ({ resources: state.resources.filter((r) => r.id !== id) })),
 
-      addFocusSeconds: (subjectId, seconds) => set((state) => ({
-        focusLogs: [...state.focusLogs, {
-          id: generateId("focus"),
-          userId: state.user?.id || "unknown",
-          subjectId,
-          durationSeconds: seconds,
-          createdAt: new Date().toISOString(),
-        }]
-      })),
+      // ----- Focus Logs -----
+      addFocusSeconds: (subjectId, seconds) =>
+        set((state) => ({
+          focusLogs: [
+            ...state.focusLogs,
+            {
+              id: generateId(),
+              userId: state.user?.id || getOrCreateDeviceId(),
+              subjectId,
+              durationSeconds: seconds,
+              createdAt: new Date().toISOString(),
+            },
+          ],
+        })),
 
-      addPlannerEvent: (title, date, startTime, endTime, color, subjectId, taskId) => {
-        let newEvent: PlannerEvent;
+      // ----- Planner Events -----
+      addPlannerEvent: (title, date, startTime, endTime, color, subjectId, taskId, description) => {
+        let newEvent!: PlannerEvent;
         set((state) => {
           newEvent = {
-            id: generateId("evt"),
-            userId: state.user?.id || "unknown",
+            id: generateId(),
+            userId: state.user?.id || getOrCreateDeviceId(),
             title,
+            description: description || "",
             date,
             startTime,
             endTime,
@@ -603,42 +667,30 @@ export const useDatabase = create<DatabaseState & DatabaseActions>()(
           };
           return { plannerEvents: [...state.plannerEvents, newEvent] };
         });
-        return newEvent!;
+        return newEvent;
       },
 
-      updatePlannerEvent: (id, updates) => set((state) => ({
-        plannerEvents: state.plannerEvents.map(e => e.id === id ? { ...e, ...updates } : e),
-      })),
+      updatePlannerEvent: (id, updates) =>
+        set((state) => ({
+          plannerEvents: state.plannerEvents.map((e) =>
+            e.id === id ? { ...e, ...updates } : e
+          ),
+        })),
 
-      deletePlannerEvent: (id) => set((state) => ({
-        plannerEvents: state.plannerEvents.filter(e => e.id !== id),
-      })),
-
-      resetDatabase: () => set({ ...EMPTY_STATE }),
-
-      restoreFromCloud: (data) => set((state) => {
-        if (!data || (!data.subjects?.length && !data.notes?.length && !data.tasks?.length)) return {};
-        return {
-          subjects: data.subjects || [],
-          folders: data.folders || [],
-          files: data.files || [],
-          notes: data.notes || [],
-          tasks: data.tasks || [],
-          resources: data.resources || [],
-          focusLogs: data.focusLogs || [],
-          plannerEvents: data.plannerEvents || [],
-        };
-      }),
+      deletePlannerEvent: (id) =>
+        set((state) => ({
+          plannerEvents: state.plannerEvents.filter((e) => e.id !== id),
+        })),
     }),
     {
-      name: "monospace_db",
-      storage: createJSONStorage(() => localStorage),
+      name: DB_STORAGE_KEY,
+      storage: idbStorage,
       partialize: (state) => ({
         user: state.user,
         subjects: state.subjects,
         folders: state.folders,
-        // Never persist files with blob: URLs — they die on page refresh
-        files: state.files.filter(f => !f.isUploading),
+        // Don't persist ephemeral blob: URLs — getFileBlob() regenerates them
+        files: state.files.map((f) => ({ ...f, url: "" })),
         notes: state.notes,
         tasks: state.tasks,
         resources: state.resources,
@@ -646,15 +698,15 @@ export const useDatabase = create<DatabaseState & DatabaseActions>()(
         plannerEvents: state.plannerEvents,
       }),
       onRehydrateStorage: () => (state) => {
-        if (state && typeof document !== "undefined") {
-          const theme = state.user?.theme || "light";
-          document.documentElement.setAttribute("data-theme", theme);
-          // Safety net: strip any zombie uploading files that somehow survived
-          if (state.files?.some(f => f.isUploading || f.url?.startsWith('blob:'))) {
-            state.files = state.files.filter(f => !f.isUploading && !f.url?.startsWith('blob:'));
+        if (state) {
+          if (state.files && Array.isArray(state.files)) {
+            state.files = state.files.map((f) =>
+              f.url?.startsWith("blob:") ? { ...f, url: "" } : f
+            );
           }
+          applyTheme(state.user?.theme ?? "light");
         }
-      }
+      },
     }
   )
 );

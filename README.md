@@ -1,173 +1,155 @@
-# Monospace
+<div align="center">
+  <img src="docs/banner.svg" alt="Monospace — a local-first study workspace" width="100%" />
+</div>
 
-> A distraction-free, subject-oriented workspace for deep study and focus.
+<h1 align="center">Monospace</h1>
 
-![Monospace Banner](./public/banner.png) *(Replace with your banner image)*
+<p align="center">
+  Notes, PDFs, tasks, a planner and a focus timer in one quiet window.<br />
+  No account, no server, no tracking. Everything stays on your device.
+</p>
 
----
-
-## ⚡ Overview
-
-**Monospace** is a web application designed for students and researchers who need a clean, single-window environment for studying. It unifies note-taking, task management, PDF reading, bookmarking, and time tracking under dedicated subject workspaces.
-
-Built with Next.js 16 App Router, React 19, Supabase for authentication & storage, Prisma with PostgreSQL, and Zustand with local storage persistence for fast performance.
-
----
-
-## ✨ Features
-
-- **Subject Workspaces**: Organize materials, notes, files, and tasks by subject with color-coded tags.
-- **Distraction-Free Focus Overlay**: A multi-pane overlay with side-by-side PDF reader, quick notes editor, task list, and bookmark drawer.
-- **Markdown Note Editor**: Live rendering editor with auto-save, code highlighting, and full-screen focus view.
-- **PDF & Document Vault**: Embedded client-side PDF viewer powered by PDF.js, with instant local preview and background cloud synchronization.
-- **Task & Calendar Planner**: Kanban-style task queues with priority badges (Low, Medium, High, Urgent), subtask support, and recurring events.
-- **Command Palette (`Ctrl+K` / `Cmd+K`)**: Instant global search across subjects, notes, tasks, and uploaded files.
-- **Focus Timer & Logging**: Track focus time per subject with session logs and stats.
-- **Resource Hub**: Save and organize reference links, YouTube videos, and web articles per subject.
-- **Theme Support**: Seamless Light Mode (warm paper tint) and Dark Mode (deep space palette).
+<p align="center">
+  <a href="https://github.com/TheDeductor/monospace/actions/workflows/ci.yml">
+    <img src="https://github.com/TheDeductor/monospace/actions/workflows/ci.yml/badge.svg" alt="CI" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-MIT-00c9c8" alt="MIT License" />
+  </a>
+  <img src="https://img.shields.io/badge/Next.js-16-000000?logo=next.js" alt="Next.js 16" />
+  <img src="https://img.shields.io/badge/PWA-offline--ready-00c9c8" alt="Offline ready" />
+</p>
 
 ---
 
-## 🖼️ Screenshots
+## Why Monospace
 
-| Workspace Dashboard | Focus Mode Overlay |
-| :---: | :---: |
-| ![Dashboard Screenshot](./public/screenshots/dashboard.png) | ![Focus Mode Screenshot](./public/screenshots/focus-mode.png) |
+- **Your work stays yours.** Notes, PDFs and files live in your browser's storage — nothing is uploaded anywhere.
+- **It works offline.** Install it once and it opens with the Wi-Fi off.
+- **One window.** Read a PDF, take notes and run a focus timer side by side, without alt-tabbing between five apps.
 
-| Planner & Calendar | Resource Hub |
-| :---: | :---: |
-| ![Planner Screenshot](./public/screenshots/planner.png) | ![Resources Screenshot](./public/screenshots/resources.png) |
+## Screenshots
 
-*(Place your images in `public/screenshots/` and update paths as needed)*
+![Dashboard — today's schedule, tasks and recent subjects](docs/screenshots/dashboard.png)
 
----
+| Planner | Focus mode |
+| --- | --- |
+| ![Calendar and day timeline](docs/screenshots/planner.png) | ![PDF and notes beside a focus timer](docs/screenshots/focus.png) |
 
-## 🛠️ Tech Stack
+## Features
 
-### Core Framework & UI
-- **Framework**: [Next.js 16](https://nextjs.org/) (App Router, Turbopack)
-- **UI & React**: React 19, Lucide Icons, Canvas Confetti
-- **Styling**: Tailwind CSS v4, Vanilla CSS Design Tokens
-- **State Management**: Zustand 5 (with `persist` middleware & `idb-keyval`)
+- **Subject workspaces** — colour-coded subjects holding their own files, notes, tasks and links.
+- **PDF reader** — renders locally with PDF.js; no upload, no conversion.
+- **Markdown notes** — auto-saving editor with a full-screen view.
+- **Tasks** — priorities, due dates, subtasks, recurring tasks and drag-to-schedule.
+- **Planner** — month calendar plus a day timeline for study blocks.
+- **Focus mode** — full-screen timer with the document and notes beside it; every finished session is logged.
+- **Command palette** — `Ctrl`/`Cmd` + `K` from anywhere.
+- **Automatic backups** — write the whole workspace (including uploaded files) to a file on your disk as you edit.
+- **Light and dark** — warm paper or deep space, remembered between visits.
 
-### Backend & Database
-- **Auth & Storage**: [Supabase](https://supabase.com/) (OAuth Google, Email Auth, Cloud Bucket Storage)
-- **ORM & Database**: [Prisma](https://prisma.io/) with PostgreSQL (Supabase Connection Pooling)
-- **PDF Rendering**: `pdfjs-dist` (Client-side dynamic render)
+## Your data
 
----
+Monospace has no backend. Two things store your work:
 
-## 🚀 Getting Started
+| What | Where |
+| --- | --- |
+| Notes, tasks, planner, settings | IndexedDB in your browser |
+| Uploaded file bytes | IndexedDB, one entry per file |
+| Offline app shell | Cache Storage (service worker) |
 
-### Prerequisites
+That means a few things are worth knowing:
 
-- Node.js `20.x` or higher
-- npm, yarn, or pnpm
-- A Supabase project (for database, auth, and file storage)
+- **Clearing "cookies and other site data" deletes your workspace.** Clearing only the cache does not.
+- Each browser and device has its own copy — they do not sync.
+- Set up **Settings → Data Safety → Choose backup file** and point it at a synced folder (Dropbox, iCloud, OneDrive). Then your data survives a cleared browser, and you always have a restorable JSON file.
+- **Export Workspace Data** in Settings gives you the same file on demand.
 
-### 1. Clone the Repository
+## Getting started
+
+**Requirements:** Node.js 20 or newer, and npm.
 
 ```bash
-git clone https://github.com/your-username/monospace.git
+git clone https://github.com/TheDeductor/monospace.git
 cd monospace
-```
-
-### 2. Install Dependencies
-
-```bash
 npm install
-```
-
-### 3. Configure Environment Variables
-
-Create a `.env.local` file in the project root (you can copy from `.env.example`):
-
-```bash
-cp .env.example .env.local
-```
-
-Fill in your Supabase and PostgreSQL connection details:
-
-```env
-NEXT_PUBLIC_SUPABASE_URL="https://your-project.supabase.co"
-NEXT_PUBLIC_SUPABASE_ANON_KEY="your-anon-key"
-SUPABASE_SERVICE_ROLE_KEY="your-service-role-key"
-
-DATABASE_URL="postgresql://postgres:password@db.your-project.supabase.co:6543/postgres?pgbouncer=true"
-DIRECT_URL="postgresql://postgres:password@db.your-project.supabase.co:5432/postgres"
-```
-
-### 4. Setup Prisma Database Schema
-
-```bash
-npx prisma generate
-npx prisma db push
-```
-
-### 5. Run Development Server
-
-```bash
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) in your browser.
+Open <http://localhost:3000>.
 
----
+For a production build:
 
-## 🌐 Deploying to Netlify
-
-This project includes a pre-configured `netlify.toml` file for deployment.
-
-### Deploy Steps:
-
-1. Push your code to your GitHub repository.
-2. Go to [Netlify Dashboard](https://app.netlify.com/) → **Add new site** → **Import an existing project**.
-3. Connect your GitHub account and select your repository.
-4. Set Build Settings:
-   - **Build command**: `npm run build`
-   - **Publish directory**: `.next`
-5. Under **Site configuration > Environment variables**, add the following:
-   - `NEXT_PUBLIC_SUPABASE_URL`
-   - `NEXT_PUBLIC_SUPABASE_ANON_KEY`
-   - `SUPABASE_SERVICE_ROLE_KEY`
-   - `DATABASE_URL`
-   - `DIRECT_URL`
-   - `NETLIFY_NEXT_PLUGIN_SKIP` = `false`
-6. Click **Deploy Site**. Netlify will automatically build and deploy your app.
-
----
-
-## 📁 Repository Structure
-
-```
-monospace/
-├── prisma/
-│   └── schema.prisma         # Database models (User, Subject, Note, Task, etc.)
-├── public/                   # Static assets & icons
-├── src/
-│   ├── app/                  # Next.js App Router pages & API routes
-│   │   ├── api/              # Sync & Auth API endpoints
-│   │   ├── dashboard/        # Main overview dashboard
-│   │   ├── planner/          # Calendar and task planner
-│   │   ├── settings/         # User preferences
-│   │   └── subject/[id]/     # Dynamic subject view
-│   ├── components/           # Reusable UI components
-│   │   ├── AppLayout.tsx     # Workspace shell & sidebar
-│   │   ├── CommandPalette.tsx# Ctrl+K global search
-│   │   ├── CustomPdfViewer.tsx # Custom PDF reader engine
-│   │   └── FocusModeOverlay.tsx# Multi-pane focus mode
-│   ├── context/
-│   │   └── DatabaseContext.tsx# Zustand database store & Supabase sync
-│   ├── utils/
-│   │   └── supabase/         # Client & Server Supabase helpers
-│   └── globals.css           # Design tokens, variables, & utility classes
-├── netlify.toml              # Netlify build configuration
-├── .env.example              # Environment variable template
-└── package.json
+```bash
+npm run build
+npm start
 ```
 
----
+## Install it as an app
 
-## 📄 License
+The offline service worker only runs in a production build, so use `npm start` or a deployed URL.
 
-This project is open-source and available under the [MIT License](LICENSE).
+1. Open the app over HTTPS (or `localhost`).
+2. Chrome/Edge: click the install icon in the address bar. Safari/iOS: Share → *Add to Home Screen*.
+3. Visit each screen once while online — after that the app opens with no connection.
+
+The service worker is registered in production only, so hot reload keeps working in development.
+
+### Deploy your own
+
+[![Deploy to Netlify](https://www.netlify.com/img/deploy/button.svg)](https://app.netlify.com/start/deploy?repository=https://github.com/TheDeductor/monospace)
+
+`netlify.toml` is already configured. Any Node host works the same way: `npm run build` then `npm start`.
+
+## Keyboard shortcuts
+
+| Keys | Action |
+| --- | --- |
+| `Ctrl`/`Cmd` + `K` | Command palette |
+| `Esc` | Close palette, panel or modal |
+
+## Tech stack
+
+Next.js 16 (App Router) · React 19 · TypeScript · Tailwind CSS v4 · Zustand with IndexedDB persistence (`idb-keyval`) · PDF.js · a hand-written service worker.
+
+## Project structure
+
+```
+src/
+├── app/                     pages: dashboard, planner, settings, subject/[id], subject/[id]/focus
+├── components/              UI, planner, PDF viewer, data-safety and service-worker glue
+├── context/                 Zustand store, IndexedDB persistence, backups
+├── hooks/                   blob URL resolution
+└── lib/                     backup file handling, storage permissions
+public/
+├── sw.js                    offline service worker
+├── offline.html             fallback page
+└── manifest.json            PWA manifest
+```
+
+## Roadmap
+
+- [x] Local-first storage with export/import
+- [x] Offline service worker, persistent storage, automatic file backups
+- [ ] Flashcards with spaced repetition
+- [ ] Mobile and tablet layouts
+- [ ] Full-text search across notes and PDFs
+- [ ] Docker image and self-host guide
+- [ ] Desktop build (Tauri)
+- [ ] Optional end-to-end encrypted sync
+
+## Contributing
+
+Issues and pull requests are welcome. Please run the same checks CI does before opening a PR:
+
+```bash
+npx tsc --noEmit
+npm run lint
+npm run build
+```
+
+Small, focused changes are easier to review than large ones. If you are planning something bigger, open an issue first so we can agree on the approach.
+
+## License
+
+[MIT](LICENSE) © TheDeductor

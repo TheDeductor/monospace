@@ -1,9 +1,9 @@
 "use client";
 
-import React, { useState, useMemo, useCallback } from "react";
+import React, { useState, useMemo, useCallback, useEffect } from "react";
 import { useDatabase } from "@/context/DatabaseContext";
 import { AppLayout } from "@/components/AppLayout";
-import { CalendarGrid, type CalendarView } from "@/components/planner/CalendarGrid";
+import { CalendarGrid } from "@/components/planner/CalendarGrid";
 import { DayTimeline } from "@/components/planner/DayTimeline";
 import { EventModal } from "@/components/planner/EventModal";
 import { EventPopover } from "@/components/planner/EventPopover";
@@ -16,6 +16,16 @@ const formatDateKey = (d: Date) => {
   return `${y}-${m}-${day}`;
 };
 
+/**
+ * macOS-Grade Study Planner & Calendar
+ *
+ * Deeply connects:
+ * 1. Calendar Month Grid & Daily Time-Blocking Planner
+ * 2. Smart anchored Event Popover / Inspector with notes
+ * 3. Synchronization between date selection, mini-calendar, and timeline
+ * 4. Esc key dismissal across all dialogs
+ * 5. Minimalist monochrome product design
+ */
 export default function PlannerPage() {
   const user = useDatabase((s) => s.user);
   const tasks = useDatabase((s) => s.tasks);
@@ -26,196 +36,268 @@ export default function PlannerPage() {
   const deletePlannerEvent = useDatabase((s) => s.deletePlannerEvent);
 
   const [selectedDate, setSelectedDate] = useState(() => new Date());
-  const [currentMonth, setCurrentMonth] = useState(() => new Date(new Date().getFullYear(), new Date().getMonth(), 1));
-  const [activeView, setActiveView] = useState<CalendarView>("Month");
+  const [currentMonth, setCurrentMonth] = useState(
+    () => new Date(new Date().getFullYear(), new Date().getMonth(), 1)
+  );
 
-  // Modal state (for editing)
-  const [modalOpen, setModalOpen] = useState(false);
-  const [editingEvent, setEditingEvent] = useState<PlannerEvent | null>(null);
-  const [defaultStartTime, setDefaultStartTime] = useState("09:00");
-  const [defaultEndTime, setDefaultEndTime] = useState("10:00");
-
-  // Popover state (for creation via double-click)
+  // Popover state (for anchored quick creation & inspection)
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [popoverAnchor, setPopoverAnchor] = useState<DOMRect | null>(null);
   const [popoverDate, setPopoverDate] = useState(() => new Date());
+  const [popoverEventToEdit, setPopoverEventToEdit] = useState<PlannerEvent | null>(null);
+
+  // Full Modal state (fallback dialog)
+  const [modalOpen, setModalOpen] = useState(false);
+  const [modalEditingEvent, setModalEditingEvent] = useState<PlannerEvent | null>(null);
+  const [defaultStartTime, setDefaultStartTime] = useState("09:00");
+  const [defaultEndTime, setDefaultEndTime] = useState("10:00");
 
   const selectedDateKey = formatDateKey(selectedDate);
 
-  // Events for selected day
+  // Synchronized day events for active date
   const dayEvents = useMemo(
-    () => plannerEvents
-      .filter((e) => e.date === selectedDateKey)
-      .sort((a, b) => a.startTime.localeCompare(b.startTime)),
+    () =>
+      plannerEvents
+        .filter((e) => e.date === selectedDateKey)
+        .sort((a, b) => a.startTime.localeCompare(b.startTime)),
     [plannerEvents, selectedDateKey]
   );
 
-  // Unscheduled tasks
+  // Unscheduled tasks for inbox
   const scheduledTaskIds = useMemo(
     () => new Set(plannerEvents.filter((e) => e.taskId).map((e) => e.taskId)),
     [plannerEvents]
   );
 
   const unscheduledTasks = useMemo(
-    () => tasks.filter((t) => {
-      if (t.status === "completed") return false;
-      if (scheduledTaskIds.has(t.id)) return false;
-      if (!t.dueDate) return true;
-      return t.dueDate === selectedDateKey;
-    }).slice(0, 10),
+    () =>
+      tasks
+        .filter((t) => {
+          if (t.status === "completed") return false;
+          if (scheduledTaskIds.has(t.id)) return false;
+          if (!t.dueDate) return true;
+          return t.dueDate === selectedDateKey;
+        })
+        .slice(0, 10),
     [tasks, selectedDateKey, scheduledTaskIds]
   );
 
-  // Event labels for calendar grid
-  const eventLabels = useMemo(() => {
-    const labels: Record<string, { title: string; color: string }[]> = {};
-    for (const evt of plannerEvents) {
-      if (!labels[evt.date]) labels[evt.date] = [];
-      labels[evt.date].push({ title: evt.title, color: evt.color });
-    }
-    for (const task of tasks) {
-      if (task.dueDate && task.status !== "completed") {
-        if (!labels[task.dueDate]) labels[task.dueDate] = [];
-        const sub = subjects.find((s) => s.id === task.subjectId);
-        labels[task.dueDate].push({
-          title: task.title,
-          color: sub?.color || "#6b7280",
-        });
+  // ── Global Keyboard Shortcuts ──
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPopoverOpen(false);
+        setModalOpen(false);
+        setPopoverEventToEdit(null);
+        setModalEditingEvent(null);
       }
-    }
-    return labels;
-  }, [plannerEvents, tasks, subjects]);
-
-  // Dots for calendar
-  const eventDots = useMemo(() => {
-    const dots: Record<string, string[]> = {};
-    for (const evt of plannerEvents) {
-      if (!dots[evt.date]) dots[evt.date] = [];
-      dots[evt.date].push(evt.color);
-    }
-    for (const task of tasks) {
-      if (task.dueDate && task.status !== "completed") {
-        if (!dots[task.dueDate]) dots[task.dueDate] = [];
-        const sub = subjects.find((s) => s.id === task.subjectId);
-        dots[task.dueDate].push(sub?.color || "#6b7280");
-      }
-    }
-    return dots;
-  }, [plannerEvents, tasks, subjects]);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
 
   // ── Handlers ──
 
-  // Double-click on calendar cell → open popover
+  // Select date handler (syncs month if navigated to out-of-month date)
+  const handleSelectDate = useCallback(
+    (date: Date) => {
+      setSelectedDate(date);
+      const dateMonth = new Date(date.getFullYear(), date.getMonth(), 1);
+      if (dateMonth.getTime() !== currentMonth.getTime()) {
+        setCurrentMonth(dateMonth);
+      }
+    },
+    [currentMonth]
+  );
+
+  // Double-click on calendar cell → open anchored creation popover
   const handleDoubleClickDate = useCallback((date: Date, anchorRect: DOMRect) => {
     setPopoverDate(date);
     setPopoverAnchor(anchorRect);
+    setPopoverEventToEdit(null);
     setPopoverOpen(true);
   }, []);
 
-  // Popover save
-  const handlePopoverSave = useCallback((data: {
-    title: string;
-    date: string;
-    startTime: string;
-    endTime: string;
-    subjectId: string | null;
-    color: string;
-  }) => {
-    addPlannerEvent(data.title, data.date, data.startTime, data.endTime, data.color, data.subjectId, null);
-  }, [addPlannerEvent]);
+  // Click on event pill in calendar → open inspector popover
+  const handleEventClick = useCallback((event: PlannerEvent, anchorRect: DOMRect) => {
+    setPopoverDate(new Date(event.date + "T00:00:00"));
+    setPopoverAnchor(anchorRect);
+    setPopoverEventToEdit(event);
+    setPopoverOpen(true);
+  }, []);
 
-  // Add button → open popover centered
+  // Top bar add button → open popover anchored to active selection or centered
   const handleAddEvent = useCallback(() => {
-    setEditingEvent(null);
+    setModalEditingEvent(null);
     setDefaultStartTime("09:00");
     setDefaultEndTime("10:00");
     setModalOpen(true);
   }, []);
 
-  // Timeline create (click on empty slot)
-  const handleCreateEvent = useCallback((startTime: string, endTime: string) => {
-    setEditingEvent(null);
-    setDefaultStartTime(startTime);
-    setDefaultEndTime(endTime);
-    setModalOpen(true);
-  }, []);
+  // Timeline click / Add block
+  const handleCreateTimelineEvent = useCallback(
+    (startTime: string, endTime: string, anchorRect?: DOMRect) => {
+      if (anchorRect) {
+        setPopoverDate(selectedDate);
+        setPopoverAnchor(anchorRect);
+        setPopoverEventToEdit(null);
+        setPopoverOpen(true);
+      } else {
+        setModalEditingEvent(null);
+        setDefaultStartTime(startTime);
+        setDefaultEndTime(endTime);
+        setModalOpen(true);
+      }
+    },
+    [selectedDate]
+  );
 
-  const handleEditEvent = useCallback((event: PlannerEvent) => {
-    setEditingEvent(event);
-    setModalOpen(true);
-  }, []);
-
-  const handleSaveEvent = useCallback((data: {
-    title: string;
-    date: string;
-    startTime: string;
-    endTime: string;
-    subjectId: string | null;
-    color: string;
-  }) => {
-    if (editingEvent) {
-      updatePlannerEvent(editingEvent.id, data);
+  // Timeline event click → open inspector
+  const handleEditTimelineEvent = useCallback((event: PlannerEvent, anchorRect?: DOMRect) => {
+    if (anchorRect) {
+      setPopoverDate(new Date(event.date + "T00:00:00"));
+      setPopoverAnchor(anchorRect);
+      setPopoverEventToEdit(event);
+      setPopoverOpen(true);
     } else {
-      addPlannerEvent(data.title, data.date, data.startTime, data.endTime, data.color, data.subjectId, null);
+      setModalEditingEvent(event);
+      setModalOpen(true);
     }
-  }, [editingEvent, updatePlannerEvent, addPlannerEvent]);
+  }, []);
 
-  const handleDeleteEvent = useCallback(() => {
-    if (editingEvent) {
-      deletePlannerEvent(editingEvent.id);
-      setEditingEvent(null);
+  // Popover save (handles both creation & update with notes)
+  const handlePopoverSave = useCallback(
+    (data: {
+      id?: string;
+      title: string;
+      description?: string;
+      date: string;
+      startTime: string;
+      endTime: string;
+      subjectId: string | null;
+      color: string;
+    }) => {
+      if (data.id) {
+        updatePlannerEvent(data.id, {
+          title: data.title,
+          description: data.description,
+          date: data.date,
+          startTime: data.startTime,
+          endTime: data.endTime,
+          subjectId: data.subjectId,
+          color: data.color,
+        });
+      } else {
+        addPlannerEvent(
+          data.title,
+          data.date,
+          data.startTime,
+          data.endTime,
+          data.color,
+          data.subjectId,
+          null,
+          data.description
+        );
+      }
+      setPopoverOpen(false);
+      setPopoverEventToEdit(null);
+    },
+    [addPlannerEvent, updatePlannerEvent]
+  );
+
+  const handlePopoverDelete = useCallback(
+    (id: string) => {
+      deletePlannerEvent(id);
+      setPopoverOpen(false);
+      setPopoverEventToEdit(null);
+    },
+    [deletePlannerEvent]
+  );
+
+  // Modal save (handles creation & update with notes)
+  const handleModalSave = useCallback(
+    (data: {
+      title: string;
+      description?: string;
+      date: string;
+      startTime: string;
+      endTime: string;
+      subjectId: string | null;
+      color: string;
+    }) => {
+      if (modalEditingEvent) {
+        updatePlannerEvent(modalEditingEvent.id, data);
+      } else {
+        addPlannerEvent(
+          data.title,
+          data.date,
+          data.startTime,
+          data.endTime,
+          data.color,
+          data.subjectId,
+          null,
+          data.description
+        );
+      }
+      setModalOpen(false);
+      setModalEditingEvent(null);
+    },
+    [modalEditingEvent, updatePlannerEvent, addPlannerEvent]
+  );
+
+  const handleModalDelete = useCallback(() => {
+    if (modalEditingEvent) {
+      deletePlannerEvent(modalEditingEvent.id);
+      setModalOpen(false);
+      setModalEditingEvent(null);
     }
-  }, [editingEvent, deletePlannerEvent]);
+  }, [modalEditingEvent, deletePlannerEvent]);
 
-  const handleScheduleTask = useCallback((task: Task, startTime: string) => {
-    const sub = subjects.find((s) => s.id === task.subjectId);
-    const [h, m] = startTime.split(":").map(Number);
-    const endMins = h * 60 + m + 60;
-    const endTime = `${String(Math.floor(endMins / 60)).padStart(2, "0")}:${String(endMins % 60).padStart(2, "0")}`;
+  // Schedule task from inbox
+  const handleScheduleTask = useCallback(
+    (task: Task, startTime: string) => {
+      const sub = subjects.find((s) => s.id === task.subjectId);
+      const [h, m] = startTime.split(":").map(Number);
+      const endMins = h * 60 + m + 60;
+      const endTime = `${String(Math.floor(endMins / 60)).padStart(2, "0")}:${String(
+        endMins % 60
+      ).padStart(2, "0")}`;
 
-    addPlannerEvent(
-      task.title,
-      selectedDateKey,
-      startTime,
-      endTime,
-      sub?.color || "#00c9c8",
-      task.subjectId,
-      task.id
-    );
-  }, [subjects, selectedDateKey, addPlannerEvent]);
-
-  // Select date handler (updates both selected date and month if needed)
-  const handleSelectDate = useCallback((date: Date) => {
-    setSelectedDate(date);
-    // If the selected date is in a different month, update the month
-    const dateMonth = new Date(date.getFullYear(), date.getMonth(), 1);
-    if (dateMonth.getTime() !== currentMonth.getTime()) {
-      setCurrentMonth(dateMonth);
-    }
-  }, [currentMonth]);
+      addPlannerEvent(
+        task.title,
+        selectedDateKey,
+        startTime,
+        endTime,
+        sub?.color || "#00c9c8",
+        task.subjectId,
+        task.id,
+        task.description || ""
+      );
+    },
+    [subjects, selectedDateKey, addPlannerEvent]
+  );
 
   if (!user) return null;
 
   return (
     <AppLayout noPadding>
-      <div className="flex h-full animate-fade-in">
-        {/* Left: Calendar Grid (~60%) */}
-        <div className="flex-[1.4] border-r border-[var(--border-light)] flex flex-col overflow-hidden min-w-0">
+      <div className="flex h-full animate-fade-in overflow-hidden">
+        {/* Left: macOS Calendar Grid (~62%) */}
+        <div className="flex-[1.6] border-r border-[var(--border-light)] flex flex-col overflow-hidden min-w-0">
           <CalendarGrid
             selectedDate={selectedDate}
             onSelectDate={handleSelectDate}
             currentMonth={currentMonth}
             onMonthChange={setCurrentMonth}
-            eventDots={eventDots}
-            eventLabels={eventLabels}
+            events={plannerEvents}
+            onEventClick={handleEventClick}
             onDoubleClickDate={handleDoubleClickDate}
             onAddEvent={handleAddEvent}
-            activeView={activeView}
-            onViewChange={setActiveView}
+            subjects={subjects}
           />
         </div>
 
-        {/* Right: Day Timeline (~40%) */}
+        {/* Right: Connected Daily Planner Timeline (~38%) */}
         <div className="flex-1 flex flex-col bg-[var(--bg-sidebar)] min-w-0">
           <DayTimeline
             date={selectedDate}
@@ -224,9 +306,9 @@ export default function PlannerPage() {
             subjects={subjects}
             onEventUpdate={updatePlannerEvent}
             onEventDelete={deletePlannerEvent}
-            onCreateEvent={handleCreateEvent}
+            onCreateEvent={handleCreateTimelineEvent}
             onScheduleTask={handleScheduleTask}
-            onEditEvent={handleEditEvent}
+            onEditEvent={handleEditTimelineEvent}
             onSelectDate={handleSelectDate}
             currentMonth={currentMonth}
             onMonthChange={setCurrentMonth}
@@ -235,36 +317,52 @@ export default function PlannerPage() {
         </div>
       </div>
 
-      {/* Event Popover (inline creation via double-click) */}
+      {/* macOS Calendar-Style Anchored Event Popover */}
       <EventPopover
         isOpen={popoverOpen}
         anchorRect={popoverAnchor}
         date={popoverDate}
-        onClose={() => setPopoverOpen(false)}
+        onClose={() => {
+          setPopoverOpen(false);
+          setPopoverEventToEdit(null);
+        }}
         onSave={handlePopoverSave}
+        onDelete={handlePopoverDelete}
         subjects={subjects}
+        eventToEdit={popoverEventToEdit}
       />
 
-      {/* Event Modal (editing + timeline creation) */}
+      {/* Minimalist Full Modal Dialog */}
       <EventModal
         isOpen={modalOpen}
-        onClose={() => { setModalOpen(false); setEditingEvent(null); }}
-        onSave={handleSaveEvent}
-        onDelete={editingEvent ? handleDeleteEvent : undefined}
-        subjects={subjects}
-        initialData={editingEvent ? {
-          title: editingEvent.title,
-          date: editingEvent.date,
-          startTime: editingEvent.startTime,
-          endTime: editingEvent.endTime,
-          subjectId: editingEvent.subjectId,
-        } : {
-          title: "",
-          date: selectedDateKey,
-          startTime: defaultStartTime,
-          endTime: defaultEndTime,
-          subjectId: null,
+        onClose={() => {
+          setModalOpen(false);
+          setModalEditingEvent(null);
         }}
+        onSave={handleModalSave}
+        onDelete={modalEditingEvent ? handleModalDelete : undefined}
+        isEditing={!!modalEditingEvent}
+        subjects={subjects}
+        initialData={
+          modalEditingEvent
+            ? {
+                title: modalEditingEvent.title,
+                description: modalEditingEvent.description,
+                date: modalEditingEvent.date,
+                startTime: modalEditingEvent.startTime,
+                endTime: modalEditingEvent.endTime,
+                subjectId: modalEditingEvent.subjectId,
+                color: modalEditingEvent.color,
+              }
+            : {
+                title: "",
+                description: "",
+                date: selectedDateKey,
+                startTime: defaultStartTime,
+                endTime: defaultEndTime,
+                subjectId: null,
+              }
+        }
       />
     </AppLayout>
   );

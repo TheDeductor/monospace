@@ -36,14 +36,61 @@ import {
   Loader,
   AlertCircle,
   CornerDownRight,
-  Settings2,
-  X
 } from "lucide-react";
 import type * as PDFJS from "pdfjs-dist";
+import { useDatabase } from "@/context/DatabaseContext";
+
+// ── Memoized Page Component to isolate Canvas & TextLayer refs ────────────────
+interface PdfPageRowProps {
+  pageNum: number;
+  dim?: { width: number; height: number };
+  scale: number;
+  isLive: boolean;
+  onCanvasMount: (pageNum: number, el: HTMLCanvasElement | null) => void;
+  onTextLayerMount: (pageNum: number, el: HTMLDivElement | null) => void;
+}
+
+const PdfPageRow: React.FC<PdfPageRowProps> = React.memo(function PdfPageRow({
+  pageNum,
+  dim,
+  scale,
+  isLive,
+  onCanvasMount,
+  onTextLayerMount,
+}) {
+  const canvasRef = useCallback((el: HTMLCanvasElement | null) => {
+    onCanvasMount(pageNum, el);
+  }, [pageNum, onCanvasMount]);
+
+  const textLayerRef = useCallback((el: HTMLDivElement | null) => {
+    onTextLayerMount(pageNum, el);
+  }, [pageNum, onTextLayerMount]);
+
+  return (
+    <div
+      data-page={pageNum}
+      className="pdf-page-wrapper"
+      style={{
+        width: dim ? `${dim.width}px` : "100%",
+        height: dim ? `${dim.height}px` : "400px",
+        "--scale-factor": scale,
+      } as React.CSSProperties}
+    >
+      <canvas ref={canvasRef} className="pdf-canvas" />
+      <div ref={textLayerRef} className="pdf-text-layer" />
+      {!isLive && (
+        <div className="pdf-page-placeholder">
+          <span className="pdf-page-num">{pageNum}</span>
+        </div>
+      )}
+    </div>
+  );
+});
 
 // ── Props ──────────────────────────────────────────────────────────────────────
 interface CustomPdfViewerProps {
-  file: string;
+  file?: string | Uint8Array | ArrayBuffer | Blob;
+  fileId?: string;
   fileName?: string;
   onFullscreenToggle?: () => void;
   isFullscreen?: boolean;
@@ -72,6 +119,7 @@ interface PageDimension { width: number; height: number; }
 // ── Component ──────────────────────────────────────────────────────────────────
 export function CustomPdfViewer({
   file,
+  fileId,
   fileName,
   onFullscreenToggle,
   isFullscreen = false,
@@ -86,9 +134,11 @@ export function CustomPdfViewer({
   const textLayerDivRefs  = useRef<Map<number, HTMLDivElement>>(new Map());
   const textLayerInstRef  = useRef<Map<number, { render: () => Promise<void>; cancel: () => void }>>(new Map());   // TextLayer instances
   const renderedSetRef    = useRef<Set<number>>(new Set());
-  const renderingRef      = useRef<Set<number>>(new Set());
+  const renderingRef      = useRef<Map<number, number>>(new Map());
   const observerRef       = useRef<IntersectionObserver | null>(null);
-  const zoomAnchorRef     = useRef<number | null>(null);
+  const zoomAnchorRef     = useRef<{ page: number; fraction: number } | null>(null);
+  const renderGenRef      = useRef(0);
+  const didInitialFitRef  = useRef(false);
   // Stores the last viewport per page so we can call TextLayer.update() on zoom
   const viewportCacheRef  = useRef<Map<number, PDFJS.PageViewport>>(new Map());
 
@@ -128,6 +178,16 @@ export function CustomPdfViewer({
     setLivePages(prev => { const n = new Set(prev); n.delete(pageNum); return n; });
   }, []);
 
+  const handleCanvasMount = useCallback((pageNum: number, el: HTMLCanvasElement | null) => {
+    if (el) canvasRefs.current.set(pageNum, el);
+    else canvasRefs.current.delete(pageNum);
+  }, []);
+
+  const handleTextLayerMount = useCallback((pageNum: number, el: HTMLDivElement | null) => {
+    if (el) textLayerDivRefs.current.set(pageNum, el);
+    else textLayerDivRefs.current.delete(pageNum);
+  }, []);
+
   // ── Render canvas + text layer for one page ────────────────────────────────
   const renderPage = useCallback(async (pageNum: number) => {
     const pdf    = pdfDocRef.current;
@@ -137,6 +197,9 @@ export function CustomPdfViewer({
     if (renderedSetRef.current.has(pageNum)) return;   // already done at this zoom
     if (renderingRef.current.has(pageNum))  return;    // in progress — lock guard
 
+    const myGen = renderGenRef.current;
+    const stale = () => renderingRef.current.get(pageNum) !== myGen;
+
     // Cancel any stale task
     const existing = renderTasksRef.current.get(pageNum);
     if (existing) { try { existing.cancel(); } catch { /* noop */ } renderTasksRef.current.delete(pageNum); }
@@ -144,39 +207,55 @@ export function CustomPdfViewer({
     const existingTl = textLayerInstRef.current.get(pageNum);
     if (existingTl) { try { existingTl.cancel(); } catch { /* noop */ } textLayerInstRef.current.delete(pageNum); }
 
-    renderingRef.current.add(pageNum);
+    renderingRef.current.set(pageNum, myGen);
     try {
       const pdfjsLib = await import("pdfjs-dist");
-      if (!renderingRef.current.has(pageNum)) return;  // cleared while importing
+      if (stale()) return;  // cleared while importing
 
       const page     = await pdf.getPage(pageNum);
-      if (!renderingRef.current.has(pageNum)) return;  // cleared while awaiting page
+      if (stale()) return;  // cleared while awaiting page
 
       const viewport = page.getViewport({ scale, rotation });
-      const dpr      = window.devicePixelRatio || 1;
+      
+      const MAX_CANVAS_PIXELS = 2 ** 24;  // ~16.7M, same as pdf.js default
+      const MAX_CANVAS_SIDE   = 8192;
+      let outputScale = window.devicePixelRatio || 1;
+      const area = viewport.width * viewport.height;
+      if (area * outputScale ** 2 > MAX_CANVAS_PIXELS) {
+        outputScale = Math.sqrt(MAX_CANVAS_PIXELS / area);
+      }
+      const side = Math.max(viewport.width, viewport.height) * outputScale;
+      if (side > MAX_CANVAS_SIDE) {
+        outputScale *= MAX_CANVAS_SIDE / side;
+      }
 
       // ── Canvas ───────────────────────────────────────────────────────────
-      canvas.width        = Math.floor(viewport.width  * dpr);
-      canvas.height       = Math.floor(viewport.height * dpr);
+      canvas.width        = Math.floor(viewport.width  * outputScale);
+      canvas.height       = Math.floor(viewport.height * outputScale);
       canvas.style.width  = `${viewport.width}px`;
       canvas.style.height = `${viewport.height}px`;
 
       const ctx = canvas.getContext("2d");
       if (!ctx) { renderingRef.current.delete(pageNum); return; }
-      ctx.scale(dpr, dpr);
 
-      const renderTask = page.render({ canvasContext: ctx, viewport } as any);
+      const renderTask = page.render({ 
+        canvasContext: ctx, 
+        viewport,
+        transform: [outputScale, 0, 0, outputScale, 0, 0]
+      } as unknown as Parameters<typeof page.render>[0]);
       renderTasksRef.current.set(pageNum, renderTask);
       await renderTask.promise;
       renderTasksRef.current.delete(pageNum);
-      if (!renderingRef.current.has(pageNum)) return;  // recycled mid-render
+      if (stale()) return;  // recycled mid-render
 
       // ── Text Layer ───────────────────────────────────────────────────────
       // Clear any stale content
       tlDiv.innerHTML = "";
+      tlDiv.style.setProperty("--scale-round-x", "1px");
+      tlDiv.style.setProperty("--scale-round-y", "1px");
 
-      const textContent = await page.getTextContent();
-      if (!renderingRef.current.has(pageNum)) return;
+      const textContent = await page.streamTextContent({ includeMarkedContent: true });
+      if (stale()) return;
 
       // TextLayer constructor (pdfjs-dist v6)
       const textLayer = new pdfjsLib.TextLayer({
@@ -189,6 +268,12 @@ export function CustomPdfViewer({
       viewportCacheRef.current.set(pageNum, viewport);
 
       await textLayer.render();
+      
+      if (stale()) return;
+      
+      const eoc = document.createElement("div");
+      eoc.className = "endOfContent";
+      tlDiv.append(eoc);
 
       // Mark as live
       renderedSetRef.current.add(pageNum);
@@ -207,7 +292,7 @@ export function CustomPdfViewer({
         console.warn(`[PDF] render error page ${pageNum}:`, err);
       }
     } finally {
-      renderingRef.current.delete(pageNum);
+      if (!stale()) renderingRef.current.delete(pageNum);
     }
   }, [scale, rotation]);
 
@@ -217,17 +302,19 @@ export function CustomPdfViewer({
       if (Math.abs(pageNum - center) > RECYCLE_DISTANCE) clearPage(pageNum);
     };
     renderedSetRef.current.forEach(recycle);
-    renderingRef.current.forEach(recycle);
+    Array.from(renderingRef.current.keys()).forEach(recycle);
   }, [clearPage]);
 
   // ── Load PDF ──────────────────────────────────────────────────────────────
   useEffect(() => {
-    if (!file) return;
+    if (!file && !fileId) {
+      return;
+    }
     let cancelled = false;
 
     // Destroy previous
     if (loadingTaskRef.current)  { try { loadingTaskRef.current.destroy();  } catch { /* noop */ } loadingTaskRef.current  = null; }
-    if (pdfDocRef.current)       { try { (pdfDocRef.current as any).destroy();        } catch { /* noop */ } pdfDocRef.current       = null; }
+    pdfDocRef.current = null;
     renderTasksRef.current.forEach(t => { try { t.cancel(); } catch { /* noop */ } });
     renderTasksRef.current.clear();
     textLayerInstRef.current.forEach(tl => { try { tl.cancel(); } catch { /* noop */ } });
@@ -237,24 +324,98 @@ export function CustomPdfViewer({
     viewportCacheRef.current.clear();
     canvasRefs.current.clear();
     textLayerDivRefs.current.clear();
-
-    setIsLoading(true);
-    setError(null);
-    setNumPages(0);
-    setPageDims([]);
-    setLivePages(new Set());
-    setCurrentPage(1);
+    didInitialFitRef.current = false;
 
     (async () => {
       try {
+        setIsLoading(true);
+        setError(null);
+        setNumPages(0);
+        setPageDims([]);
+        setLivePages(new Set());
+        setCurrentPage(1);
+
         const pdfjsLib = await import("pdfjs-dist");
         pdfjsLib.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
 
-        const loadingTask = pdfjsLib.getDocument({ url: file });
-        loadingTaskRef.current = loadingTask;
+        // Convert blob/data URLs, Blobs, ArrayBuffers, or Uint8Arrays into TypedArray data
+        // because PDF.js Web Worker cannot fetch blob: URLs across contexts via XMLHttpRequest (results in status 0).
+        let docInit: Parameters<typeof pdfjsLib.getDocument>[0] | null = null;
 
-        const pdfDoc = await loadingTask.promise;
-        if (cancelled) { (pdfDoc as unknown as { destroy(): void }).destroy(); return; }
+        if (typeof file === "string" && file) {
+          if (file.startsWith("blob:") || file.startsWith("data:")) {
+            try {
+              const res = await fetch(file);
+              if (!res.ok) throw new Error(`HTTP ${res.status}`);
+              const buffer = await res.arrayBuffer();
+              if (cancelled) return;
+              docInit = { data: new Uint8Array(buffer) };
+            } catch (blobFetchErr) {
+              // If fetching blob URL failed (e.g. revoked), try direct IndexedDB recovery
+              if (fileId) {
+                console.warn("[PDF] Blob fetch failed, falling back to IndexedDB for fileId:", fileId, blobFetchErr);
+                const rawBlob = await useDatabase.getState().getFileBlob(fileId);
+                if (rawBlob) {
+                  const buffer = await rawBlob.arrayBuffer();
+                  if (cancelled) return;
+                  docInit = { data: new Uint8Array(buffer) };
+                }
+              }
+              if (!docInit) throw blobFetchErr;
+            }
+          } else {
+            docInit = { url: file };
+          }
+        } else if (file instanceof Blob) {
+          const buffer = await file.arrayBuffer();
+          if (cancelled) return;
+          docInit = { data: new Uint8Array(buffer) };
+        } else if (file instanceof ArrayBuffer) {
+          docInit = { data: new Uint8Array(file) };
+        } else if (file instanceof Uint8Array) {
+          docInit = { data: file };
+        }
+
+        // If docInit is not ready yet, but fileId is available, load directly from IndexedDB
+        if (!docInit && fileId) {
+          const rawBlob = await useDatabase.getState().getFileBlob(fileId);
+          if (rawBlob) {
+            const buffer = await rawBlob.arrayBuffer();
+            if (cancelled) return;
+            docInit = { data: new Uint8Array(buffer) };
+          }
+        }
+
+        if (!docInit) {
+          // File is still being prepared
+          setIsLoading(true);
+          return;
+        }
+
+        let loadingTask: PDFJS.PDFDocumentLoadingTask;
+        let pdfDoc: PDFJS.PDFDocumentProxy;
+
+        try {
+          loadingTask = pdfjsLib.getDocument(docInit);
+          loadingTaskRef.current = loadingTask;
+          pdfDoc = await loadingTask.promise;
+        } catch (initialErr) {
+          // If initial attempt with URL failed (e.g. status 0, CORS, or range error), fallback to main-thread fetch
+          if (typeof file === "string" && !("data" in (docInit as object))) {
+            console.warn("[PDF] Direct URL load failed, falling back to fetch:", initialErr);
+            const res = await fetch(file);
+            if (!res.ok) throw initialErr;
+            const fallbackBuffer = await res.arrayBuffer();
+            if (cancelled) return;
+            loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(fallbackBuffer) });
+            loadingTaskRef.current = loadingTask;
+            pdfDoc = await loadingTask.promise;
+          } else {
+            throw initialErr;
+          }
+        }
+
+        if (cancelled) return;
 
         pdfDocRef.current = pdfDoc;
         setNumPages(pdfDoc.numPages);
@@ -291,35 +452,42 @@ export function CustomPdfViewer({
     })();
 
     return () => { cancelled = true; };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [file]);
+   
+  }, [file, fileId]);
 
   // ── Destroy on unmount ────────────────────────────────────────────────────
   useEffect(() => {
+    const renderTasks = renderTasksRef.current;
+    const textLayerInst = textLayerInstRef.current;
     return () => {
-      renderTasksRef.current.forEach(t => { try { t.cancel(); } catch { /* noop */ } });
-      textLayerInstRef.current.forEach(tl => { try { tl.cancel(); } catch { /* noop */ } });
-      if (pdfDocRef.current)    { try { (pdfDocRef.current as any).destroy();    } catch { /* noop */ } }
+      renderTasks.forEach(t => { try { t.cancel(); } catch { /* noop */ } });
+      textLayerInst.forEach(tl => { try { tl.cancel(); } catch { /* noop */ } });
       if (loadingTaskRef.current) { try { loadingTaskRef.current.destroy(); } catch { /* noop */ } }
     };
   }, []);
 
   // ── On scale / rotation change: re-render all live pages ─────────────────
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!pdfDocRef.current || numPages === 0 || pageDims.length === 0) return;
+
+    renderGenRef.current += 1;
 
     // Invalidate all rendered pages
     const toRender = new Set(renderedSetRef.current);
     renderedSetRef.current.clear();
     setLivePages(new Set());
 
+    renderTasksRef.current.forEach(t => { try { t.cancel(); } catch { /* noop */ } });
+    renderTasksRef.current.clear();
+    textLayerInstRef.current.forEach(tl => { try { tl.cancel(); } catch { /* noop */ } });
+    textLayerInstRef.current.clear();
+    renderingRef.current.clear();
+
     toRender.forEach(pageNum => {
       // Clear canvas
       const canvas = canvasRefs.current.get(pageNum);
       if (canvas) { canvas.width = 0; canvas.height = 0; }
       // Cancel text layer (will be re-created in renderPage)
-      const tl = textLayerInstRef.current.get(pageNum);
-      if (tl) { try { tl.cancel(); } catch { /* noop */ } textLayerInstRef.current.delete(pageNum); }
       const tlDiv = textLayerDivRefs.current.get(pageNum);
       if (tlDiv) { tlDiv.innerHTML = ""; }
       viewportCacheRef.current.delete(pageNum);
@@ -347,8 +515,6 @@ export function CustomPdfViewer({
             for (let p = Math.max(1, pageNum - RENDER_BUFFER); p <= Math.min(numPages, pageNum + RENDER_BUFFER); p++) {
               renderPage(p);
             }
-            setCurrentPage(pageNum);
-            recycleDistant(pageNum);
           }
         });
       },
@@ -358,7 +524,7 @@ export function CustomPdfViewer({
     observerRef.current = observer;
     containerRef.current?.querySelectorAll("[data-page]").forEach(el => observer.observe(el));
     return () => observer.disconnect();
-  }, [pageDims, numPages, renderPage, recycleDistant]);
+  }, [pageDims, numPages, renderPage]);
 
   // ── Scroll → currentPage ──────────────────────────────────────────────────
   useEffect(() => {
@@ -378,6 +544,10 @@ export function CustomPdfViewer({
     return () => container.removeEventListener("scroll", handleScroll);
   }, [numPages]);
 
+  useEffect(() => {
+    if (currentPage) recycleDistant(currentPage);
+  }, [currentPage, recycleDistant]);
+
   // ── Scroll to page (instant = no animation, for zoom restores) ────────────
   const scrollToPage = useCallback((pageNum: number, instant = false) => {
     const el = containerRef.current?.querySelector<HTMLElement>(`[data-page="${pageNum}"]`);
@@ -388,38 +558,56 @@ export function CustomPdfViewer({
   const fitWidth = useCallback(() => {
     if (!containerRef.current || pageDims.length === 0) return;
     const containerW = containerRef.current.clientWidth - 48;
-    const newScale = containerW / pageDims[0].width;
+    const rot = ((rotation % 360) + 360) % 360;
+    const swap = rot === 90 || rot === 270;
+    const w = swap ? pageDims[0].height : pageDims[0].width;
+    const newScale = containerW / w;
     setScale(Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, parseFloat(newScale.toFixed(2)))));
-  }, [pageDims]);
+  }, [pageDims, rotation]);
 
   useLayoutEffect(() => {
-    if (!isLoading && pageDims.length > 0) fitWidth();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isLoading, pageDims.length]);
+    if (!isLoading && pageDims.length > 0 && !didInitialFitRef.current) {
+      didInitialFitRef.current = true;
+      fitWidth();
+    }
+   
+  }, [isLoading, pageDims.length, fitWidth]);
 
   // ── Zoom (save anchor page so we scroll back after DOM re-layout) ─────────
+  const captureZoomAnchor = () => {
+    const container = containerRef.current;
+    if (!container) return;
+    const el = container.querySelector<HTMLElement>(`[data-page="${currentPage}"]`);
+    if (!el) {
+      zoomAnchorRef.current = { page: currentPage, fraction: 0 };
+      return;
+    }
+    const visibleTop = Math.max(0, container.scrollTop - el.offsetTop);
+    const fraction = visibleTop / el.offsetHeight;
+    zoomAnchorRef.current = { page: currentPage, fraction };
+  };
+
   const zoomIn = () => {
-    zoomAnchorRef.current = currentPage;
+    captureZoomAnchor();
     setScale(s => Math.min(ZOOM_MAX, parseFloat((s + ZOOM_STEP).toFixed(2))));
   };
   const zoomOut = () => {
-    zoomAnchorRef.current = currentPage;
+    captureZoomAnchor();
     setScale(s => Math.max(ZOOM_MIN, parseFloat((s - ZOOM_STEP).toFixed(2))));
   };
 
   // After scale/rotation commit, scroll back to anchor page
-  useEffect(() => {
+  useLayoutEffect(() => {
     const anchor = zoomAnchorRef.current;
     if (anchor === null) return;
-    let r1: number, r2: number;
-    r1 = requestAnimationFrame(() => {
-      r2 = requestAnimationFrame(() => {
-        zoomAnchorRef.current = null;
-        scrollToPage(anchor, true);
-      });
-    });
-    return () => { cancelAnimationFrame(r1); cancelAnimationFrame(r2); };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    zoomAnchorRef.current = null;
+    const container = containerRef.current;
+    if (!container) return;
+    const el = container.querySelector<HTMLElement>(`[data-page="${anchor.page}"]`);
+    if (el) {
+      container.scrollTop = el.offsetTop + (el.offsetHeight * anchor.fraction);
+    }
+   
   }, [scale, rotation]);
 
   // ── Keyboard shortcuts ────────────────────────────────────────────────────
@@ -449,7 +637,12 @@ export function CustomPdfViewer({
   };
 
   // ── Computed scaled dimensions ────────────────────────────────────────────
-  const scaledDims = pageDims.map(d => ({ width: d.width * scale, height: d.height * scale }));
+  const rot = ((rotation % 360) + 360) % 360;
+  const swap = rot === 90 || rot === 270;
+  const scaledDims = pageDims.map(d => ({
+    width:  (swap ? d.height : d.width)  * scale,
+    height: (swap ? d.width  : d.height) * scale,
+  }));
 
   // ── Error state ───────────────────────────────────────────────────────────
   if (error) {
@@ -522,7 +715,7 @@ export function CustomPdfViewer({
 
           <button className="pdf-zoom-label"
             onClick={() => {
-              zoomAnchorRef.current = currentPage;
+              captureZoomAnchor();
               const cur = nearestPreset(scale);
               const idx = ZOOM_PRESETS.indexOf(cur);
               setScale(ZOOM_PRESETS[(idx + 1) % ZOOM_PRESETS.length]);
@@ -537,10 +730,10 @@ export function CustomPdfViewer({
 
           <div className="pdf-divider" />
 
-          <button className="pdf-btn pdf-btn-text" onClick={fitWidth} title="Fit to width">Fit</button>
+          <button className="pdf-btn pdf-btn-text" onClick={() => { captureZoomAnchor(); fitWidth(); }} title="Fit to width">Fit</button>
 
           <button className="pdf-btn"
-            onClick={() => { zoomAnchorRef.current = currentPage; setRotation(r => (r + 90) % 360); }}
+            onClick={() => { captureZoomAnchor(); setRotation(r => (r + 90) % 360); }}
             title="Rotate 90°">
             <RotateCw className="w-3.5 h-3.5" />
           </button>
@@ -593,37 +786,17 @@ export function CustomPdfViewer({
         )}
 
         {/* Virtual page list */}
-        {pageDims.length > 0 && Array.from({ length: pageDims.length }, (_, i) => i + 1).map(pageNum => {
-          const dim    = scaledDims[pageNum - 1];
-          const isLive = livePages.has(pageNum);
-          return (
-            <div
-              key={pageNum}
-              data-page={pageNum}
-              className="pdf-page-wrapper"
-              style={{ width: dim ? `${dim.width}px` : "100%", height: dim ? `${dim.height}px` : "400px" }}
-            >
-              {/* Canvas — raster pixels */}
-              <canvas
-                ref={el => { if (el) canvasRefs.current.set(pageNum, el); else canvasRefs.current.delete(pageNum); }}
-                className="pdf-canvas"
-              />
-
-              {/* Text Layer — invisible selectable text overlay */}
-              <div
-                ref={el => { if (el) textLayerDivRefs.current.set(pageNum, el); else textLayerDivRefs.current.delete(pageNum); }}
-                className="pdf-text-layer"
-              />
-
-              {/* Placeholder while not rendered */}
-              {!isLive && (
-                <div className="pdf-page-placeholder">
-                  <span className="pdf-page-num">{pageNum}</span>
-                </div>
-              )}
-            </div>
-          );
-        })}
+        {pageDims.length > 0 && Array.from({ length: pageDims.length }, (_, i) => i + 1).map(pageNum => (
+          <PdfPageRow
+            key={pageNum}
+            pageNum={pageNum}
+            dim={scaledDims[pageNum - 1]}
+            scale={scale}
+            isLive={livePages.has(pageNum)}
+            onCanvasMount={handleCanvasMount}
+            onTextLayerMount={handleTextLayerMount}
+          />
+        ))}
 
         {/* Skeleton placeholders for tail pages not yet dim-fetched */}
         {!isLoading && numPages > pageDims.length &&
@@ -770,7 +943,6 @@ export function CustomPdfViewer({
           display: flex; flex-direction: column; align-items: center;
           padding: ${SCROLL_PADDING_TOP}px 24px ${SCROLL_PADDING_BOT}px;
           gap: ${PAGE_GAP}px;
-          scroll-behavior: smooth;
           will-change: scroll-position;
         }
 
@@ -780,6 +952,7 @@ export function CustomPdfViewer({
           border-radius: 3px; overflow: hidden;
           box-shadow: 0 1px 3px rgba(0,0,0,0.10), 0 4px 16px rgba(0,0,0,0.06);
           background: #fff; transition: box-shadow 0.2s;
+          scroll-margin-top: 60px;
         }
         .pdf-page-wrapper:hover {
           box-shadow: 0 2px 8px rgba(0,0,0,0.12), 0 8px 24px rgba(0,0,0,0.08);
@@ -797,8 +970,16 @@ export function CustomPdfViewer({
           overflow: hidden;
           /* PDF.js sets width/height via setLayerDimensions */
           line-height: 1;
-          /* Required by pdfjs TextLayer internals */
-          --scale-factor: ${1};
+          
+          /* Full variable chain to support pdfjs-dist v6 */
+          --user-unit: 1;
+          --total-scale-factor: calc(var(--scale-factor) * var(--user-unit));
+          --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size-inv, 1));
+          
+          /* Prevent global resets from breaking glyph alignment */
+          letter-spacing: normal;
+          word-spacing: normal;
+          text-size-adjust: none;
         }
         /* All text spans inside the layer */
         .pdf-text-layer span,
@@ -808,8 +989,7 @@ export function CustomPdfViewer({
           white-space: pre;
           cursor: text;
           transform-origin: 0% 0%;
-          /* scale-x applied inline by TextLayer */
-          scale: var(--scale-x, 1) 1;
+          user-select: text;
         }
         /* Teal selection highlight matching your theme */
         .pdf-text-layer ::selection {
@@ -822,11 +1002,12 @@ export function CustomPdfViewer({
         }
         /* CSS custom properties used by PDF.js TextLayer */
         .pdf-text-layer span {
-          font-size: calc(var(--font-height) * var(--scale-factor, 1));
+          font-size: calc(var(--font-height) * var(--text-scale-factor));
           transform: rotate(var(--rotate, 0deg)) scaleX(var(--scale-x, 1));
         }
         /* markedContent grouping spans */
-        .pdf-text-layer .markedContent { top: 0; height: 0; }
+        .pdf-text-layer .markedContent { display: contents; }
+        .pdf-text-layer .endOfContent { display: block; position: absolute; left: 0; top: 100%; right: 0; bottom: 0; z-index: -1; cursor: default; }
 
         /* Placeholder */
         .pdf-page-placeholder {

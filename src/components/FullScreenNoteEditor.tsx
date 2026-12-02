@@ -9,27 +9,39 @@ interface FullScreenNoteEditorProps {
   onClose: () => void;
 }
 
+/**
+ * FullScreenNoteEditor
+ *
+ * Provides an immersive, distraction-free writing environment for subject notes.
+ * Automatically saves title and content changes with a 500ms debounce.
+ */
 export const FullScreenNoteEditor: React.FC<FullScreenNoteEditorProps> = ({ noteId, onClose }) => {
   const notes = useDatabase(s => s.notes);
   const updateNote = useDatabase(s => s.updateNote);
 
   const note = notes.find(n => n.id === noteId);
 
-  const [title, setTitle] = useState("");
-  const [content, setContent] = useState("");
+  const [prevNoteId, setPrevNoteId] = useState(noteId);
+  const [title, setTitle] = useState(note?.title || "");
+  const [content, setContent] = useState(note?.content || "");
   const [isSaved, setIsSaved] = useState(true);
 
-  // Sync state when noteId changes
-  useEffect(() => {
-    if (note) {
-      setTitle(note.title);
-      setContent(note.content);
-      setIsSaved(true);
-    }
-  }, [note?.id]);
+  // Sync state when switching to a different note without cascading effect renders
+  if (noteId !== prevNoteId) {
+    setPrevNoteId(noteId);
+    setTitle(note?.title || "");
+    setContent(note?.content || "");
+    setIsSaved(true);
+  }
 
   // Autosave
   const timeoutRef = useRef<NodeJS.Timeout | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timeoutRef.current) clearTimeout(timeoutRef.current);
+    };
+  }, []);
   const saveChanges = (newTitle: string, newContent: string) => {
     if (!noteId) return;
     setIsSaved(false);
