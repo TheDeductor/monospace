@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/images/banner.png" alt="Monospace — a local-first study workspace" width="100%" />
+  <img src="docs/images/banner-light.png" alt="Monospace — a local-first study workspace" width="100%" />
 </div>
 
 <h1 align="center">Monospace</h1>
@@ -32,16 +32,16 @@
 
 Light theme, the default:
 
-![Dashboard — today's schedule, tasks and recent subjects](docs/images/dashboard.png)
+![Dashboard — today's schedule, tasks and recent subjects](docs/images/dashboard-light.png)
 
 | Planner | Focus mode |
 | --- | --- |
-| ![Calendar and day timeline](docs/images/planner.png) | ![PDF and notes beside a focus timer](docs/images/focus.png) |
+| ![Calendar and day timeline](docs/images/planner-light.png) | ![PDF and notes beside a focus timer](docs/images/focus-light.png) |
 
 <details>
 <summary>Dark theme</summary>
 
-![The dashboard in dark theme](docs/images/dark.png)
+![The dashboard in dark theme](docs/images/dashboard-dark.png)
 
 </details>
 
