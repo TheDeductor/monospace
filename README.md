@@ -30,11 +30,20 @@
 
 ## Screenshots
 
+Light theme, the default:
+
 ![Dashboard — today's schedule, tasks and recent subjects](docs/images/dashboard.png)
 
 | Planner | Focus mode |
 | --- | --- |
 | ![Calendar and day timeline](docs/images/planner.png) | ![PDF and notes beside a focus timer](docs/images/focus.png) |
+
+<details>
+<summary>Dark theme</summary>
+
+![The dashboard in dark theme](docs/images/dark.png)
+
+</details>
 
 ## Features
 
